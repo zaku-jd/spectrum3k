@@ -1,4 +1,9 @@
-use crate::{config::Settings, preview_icons, renderer::SharedFalloff, tray};
+use crate::{
+    config::{MeterTone, Settings},
+    preview_icons,
+    renderer::SharedFalloff,
+    tray,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::json;
@@ -90,6 +95,10 @@ fn document() -> String {
         .replace(
             "/*APP_DEFAULTS*/",
             &serde_json::to_string(&Settings::default()).unwrap(),
+        )
+        .replace(
+            "/*METER_PALETTES*/",
+            &json!(MeterTone::ALL.map(|tone| (tone, tone.stops()))).to_string(),
         )
         .replace("APP_REPO_URL", REPO_URL)
         .replace("/*APP_SCRIPT*/", include_str!("settings.js"))

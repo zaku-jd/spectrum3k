@@ -14,6 +14,7 @@
   const context = canvas.getContext("2d");
   const colorPlane = $("color-plane");
   const palettes = Array.from(document.querySelectorAll("[data-palette]"));
+  const toneButtons = document.querySelectorAll("[data-meter-tone]");
   const groups = document.querySelectorAll(".segments");
   const px = v => `${v} px`;
   const columnWidth = v => +v ? px(v) : "Auto";
@@ -130,6 +131,7 @@
     $("invert_direction").checked = settings.invert_direction;
     $("auto_level").checked = settings.auto_level;
     $("show_peaks").checked = settings.show_peaks;
+    $("led_glow").checked = settings.led_glow;
     $("peak_thickness").disabled = !settings.show_peaks;
     $("bars").setAttribute("aria-pressed", settings.bars && !settings.led);
     $("smooth").setAttribute("aria-pressed", !settings.bars && !settings.led);
@@ -141,10 +143,14 @@
     }
     for (const button of palettes) button.setAttribute("aria-pressed", settings.palette === button.dataset.palette);
     $("meter-options").hidden = settings.palette !== "meter";
+    $("led-glow-row").hidden = !settings.led;
     $("custom-options").hidden = settings.palette !== "custom";
     $("peak-swatch").hidden = !settings.show_peaks;
     $("meter-retro").setAttribute("aria-pressed", !settings.meter_gradient);
     $("meter-gradient").setAttribute("aria-pressed", settings.meter_gradient);
+    for (const button of toneButtons) {
+      button.setAttribute("aria-pressed", settings.meter_tone === button.dataset.meterTone);
+    }
     const colors = customColors();
     customSwatches.forEach((swatch, i) => updateSwatch(swatch, colors[i], i <= colors.length, colors.length === 1));
     updateSwatch(peakSwatch, settings.custom_peak_color ? settings.color_peaks : null, true, true);
@@ -173,7 +179,7 @@
     });
     $(id).addEventListener("change", flush);
   }
-  for (const id of ["invert_direction", "auto_level", "show_peaks"]) {
+  for (const id of ["invert_direction", "auto_level", "show_peaks", "led_glow"]) {
     $(id).addEventListener("change", event => {
       settings[id] = event.target.checked;
       if (id === "show_peaks" && !settings.show_peaks && activeColor === peakSwatch.button) closePicker(false);
@@ -192,6 +198,9 @@
   }
   for (const [id, gradient] of [["meter-retro", false], ["meter-gradient", true]]) {
     $(id).addEventListener("click", () => { settings.meter_gradient = gradient; changed(); });
+  }
+  for (const button of toneButtons) {
+    button.addEventListener("click", () => { settings.meter_tone = button.dataset.meterTone; changed(); });
   }
   for (const button of palettes) {
     button.addEventListener("click", () => {
@@ -356,10 +365,8 @@
     return [...left, Math.trunc(center), ...right];
   }
 
-  const green = { r: .14, g: .94, b: .21 };
-  const yellow = { r: 1, g: .87, b: .10 };
-  const red = { r: 1, g: .16, b: .13 };
-  const meterRed = hex(red), meterGreen = hex(green), meterYellow = hex(yellow);
+  const meterPalettes = new Map(JSON.parse($("meter-palettes").textContent));
+  const [meterGreen, meterYellow, meterRed] = meterPalettes.get("classic").map(hex);
   const rainbowStops = [[0, meterRed], [.17, meterYellow], [.34, meterGreen],
     [.51, hex({ r: .14, g: .9, b: .97 })], [.68, hex({ r: .24, g: .34, b: 1 })],
     [.85, hex({ r: .85, g: .23, b: 1 })], [1, meterRed]];
@@ -368,25 +375,79 @@
   const meterContext = meterStrip.getContext("2d");
   let meterPixels;
 
-  function meterColor(level, gradient) {
-    if (!gradient) return level >= .82 ? red : level >= .55 ? yellow : green;
+  function meterColor([lowStop, midStop, highStop], level, gradient) {
+    if (!gradient) return level >= .82 ? highStop : level >= .55 ? midStop : lowStop;
     const [low, high, ratio] = level < .55
-      ? [green, yellow, level / .55]
-      : [yellow, red, (level - .55) / .45];
+      ? [lowStop, midStop, level / .55]
+      : [midStop, highStop, (level - .55) / .45];
     const mix = (a, b) => a + (b - a) * ratio;
     return { r: mix(low.r, high.r), g: mix(low.g, high.g), b: mix(low.b, high.b) };
   }
-  const meterTables = [false, true].map(gradient => Array.from({ length: 256 }, (_, i) => {
-    const rgb = meterColor(i / 255, gradient);
+  const meterTables = new Map([...meterPalettes].map(([tone, stops]) => [tone, [false, true].map(gradient => Array.from({ length: 256 }, (_, i) => {
+    const rgb = meterColor(stops, i / 255, gradient);
     return { css: hex(rgb), bytes: [rgb.r * 255, rgb.g * 255, rgb.b * 255, 255] };
-  }));
+  }))]));
 
-  function meterContour(width, values) {
+  // Match the native renderer's small, cached atlas of LED faces and halos.
+  const tileWidth = 32, tileHeight = 24, faceHalfWidth = 10, faceHalfHeight = 6, border = 6;
+  const atlasColumns = 16;
+  let glowAtlas, glowTable;
+
+  function prepareGlow(table) {
+    if (glowTable === table) return;
+    glowAtlas ??= document.createElement("canvas");
+    const width = tileWidth * atlasColumns, height = tileHeight * 256 / atlasColumns;
+    if (glowAtlas.width !== width) glowAtlas.width = width;
+    if (glowAtlas.height !== height) glowAtlas.height = height;
+    const atlasContext = glowAtlas.getContext("2d");
+    const pixels = atlasContext.createImageData(width, height);
+    const profile = Array.from({ length: tileWidth * tileHeight }, (_, i) => {
+      const x = i % tileWidth + .5 - tileWidth / 2;
+      const y = Math.floor(i / tileWidth) + .5 - tileHeight / 2;
+      const dx = Math.abs(x) - faceHalfWidth, dy = Math.abs(y) - faceHalfHeight;
+      const face = dx < 0 && dy < 0;
+      const distance = Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) / (border - .5);
+      const strength = face
+        ? Math.exp(-.5 * ((x / 3.3) ** 2 + (y / 3) ** 2))
+        : (.25 * Math.exp(-18 * distance ** 2) + .12 * Math.exp(-3.6 * distance ** 2))
+          * Math.max(0, 1 - distance);
+      return { face, strength };
+    });
+    for (let value = 0; value < table.length; value++) {
+      const [r, g, b] = table[value].bytes;
+      const level = value / 255, hotspot = .47 * level ** 1.55, halo = .44 + level * .56;
+      const start = Math.floor(value / atlasColumns) * tileHeight * width + (value % atlasColumns) * tileWidth;
+      for (let i = 0; i < profile.length; i++) {
+        const { face, strength } = profile[i];
+        const offset = (start + Math.floor(i / tileWidth) * width + i % tileWidth) * 4;
+        const whiten = face ? hotspot * strength : 0;
+        pixels.data[offset] = r + (255 - r) * whiten;
+        pixels.data[offset + 1] = g + (255 - g) * whiten;
+        pixels.data[offset + 2] = b + (255 - b) * whiten;
+        pixels.data[offset + 3] = face ? 255 : 255 * halo * strength;
+      }
+    }
+    atlasContext.putImageData(pixels, 0, 0);
+    glowTable = table;
+  }
+
+  function drawGlow(value, left, top, width, height) {
+    const extent = Math.min(width * .75, height * .75, 3);
+    const padX = Math.min(width * border / (2 * faceHalfWidth), extent);
+    const padY = Math.min(height * border / (2 * faceHalfHeight), extent);
+    const halfWidth = faceHalfWidth * (1 + 2 * padX / width);
+    const halfHeight = faceHalfHeight * (1 + 2 * padY / height);
+    const x = (value % atlasColumns + .5) * tileWidth;
+    const y = (Math.floor(value / atlasColumns) + .5) * tileHeight;
+    context.drawImage(glowAtlas, x - halfWidth, y - halfHeight, 2 * halfWidth, 2 * halfHeight,
+      left - padX, top - padY, width + 2 * padX, height + 2 * padY);
+  }
+
+  function meterContour(width, values, table) {
     if (meterPixels?.width !== width) {
       meterStrip.width = width;
       meterPixels = meterContext.createImageData(width, 1);
     }
-    const table = meterTables[Number(settings.meter_gradient)];
     for (let x = 0; x < width; x++) {
       const position = (x + .5) * (values.length - 1) / width;
       const i = Math.floor(position), t = position - i;
@@ -431,14 +492,17 @@
       if (image.style.width !== naturalWidth) image.style.width = naturalWidth;
     }
     const [width, height] = taskbarSize ?? [pixelWidth, pixelHeight];
-    context.translate(Math.round((pixelWidth - width) / 2), pixelHeight - height);
+    const origin = Math.round((pixelWidth - width) / 2);
+    context.translate(origin, pixelHeight - height);
     const frame = liveFrame ?? sampleFrame();
     const values = ordered(frame.values);
     const peaks = ordered(frame.peaks);
     const bandHeight = Math.max(1, Math.floor(height * settings.max_height_percent / 100));
     const capColor = peakColor();
     const meter = settings.palette === "meter";
-    const retroLed = settings.led && meter && !settings.meter_gradient;
+    const meterLed = settings.led && meter;
+    const meterTable = meterTables.get(settings.meter_tone)[Number(settings.meter_gradient)];
+    const glow = meterLed && settings.led_glow;
     context.globalAlpha = settings.spectrum_opacity;
     if (settings.bars || settings.led) {
       const cap = settings.show_peaks ? Math.min(settings.peak_thickness, bandHeight * .4) : 0;
@@ -452,23 +516,29 @@
       const margin = Math.max(0, (width - count * fixedWidth - (count - 1) * spacing) / 2);
       const inset = Math.min(spacing * .5, Math.max(0, step - 1) * .5);
       const fullFill = settings.palette === "rainbow" ? spectrumFill(width, height, height - depth) : null;
+      if (glow) prepareGlow(meterTable);
       for (let i = 0; i < count; i++) {
-        const from = Math.floor(i * values.length / count), to = Math.floor((i + 1) * values.length / count);
-        const bar = Math.max(...values.slice(from, to));
-        const peak = settings.show_peaks ? Math.max(...peaks.slice(from, to)) : 0;
         const left = desired ? margin + i * (fixedWidth + spacing) : i * step + (i ? inset : 0);
         const right = desired ? left + fixedWidth : (i + 1) * step - (i + 1 < count ? inset : 0);
+        if (right + origin < -3 || left + origin > pixelWidth + 3) continue;
+        const from = Math.floor(i * values.length / count), to = Math.floor((i + 1) * values.length / count);
+        let bar = 0, peak = 0;
+        for (let j = from; j < to; j++) {
+          bar = Math.max(bar, values[j]);
+          if (settings.show_peaks) peak = Math.max(peak, peaks[j]);
+        }
         const top = height - bar * depth / 255;
         if (bar > 0) {
           context.globalAlpha = settings.spectrum_opacity * (settings.led ? 1 : .72);
-          context.fillStyle = meter
-            ? meterTables[Number(settings.meter_gradient)][Math.round(bar)].css
-            : fullFill ?? spectrumFill(width, height, top);
+          if (!glow) context.fillStyle = meter ? meterTable[bar].css : fullFill ?? spectrumFill(width, height, top);
           if (settings.led) {
+            const cellWidth = right - left;
             for (let offset = 0; offset < depth; offset += settings.led_height + 1) {
               const cell = Math.min(settings.led_height, depth - offset);
               if (height - top < offset + cell * .5) break;
-              context.fillRect(left, height - offset - cell, right - left, cell);
+              const cellTop = height - offset - cell;
+              if (glow) drawGlow(bar, left, cellTop, cellWidth, cell);
+              else context.fillRect(left, cellTop, cellWidth, cell);
             }
           } else {
             context.fillRect(left, top, right - left, height - top);
@@ -476,8 +546,12 @@
         }
         if (peak > 0) {
           context.globalAlpha = settings.spectrum_opacity;
-          context.fillStyle = retroLed ? meterTables[0][peak].css : capColor;
-          context.fillRect(left, height - peak * depth / 255 - gap - cap, right - left, cap);
+          const capTop = height - peak * depth / 255 - gap - cap;
+          if (glow) drawGlow(peak, left, capTop, right - left, cap);
+          else {
+            context.fillStyle = meterLed ? meterTable[peak].css : capColor;
+            context.fillRect(left, capTop, right - left, cap);
+          }
         }
       }
     } else {
@@ -500,7 +574,7 @@
         context.lineTo(0, height);
         context.closePath();
         const top = settings.palette === "custom" ? toY(max) : height - bandHeight;
-        context.fillStyle = meter ? meterContour(width, values) : spectrumFill(width, height, top);
+        context.fillStyle = meter ? meterContour(width, values, meterTable) : spectrumFill(width, height, top);
         context.fill();
       }
       if (settings.show_peaks) {

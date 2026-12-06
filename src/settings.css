@@ -107,9 +107,12 @@ input[type="range"]:hover::-webkit-slider-thumb { background: #fff; }
 .palette-heading h2 { margin: 0; }
 .palette-choices { flex: 1; }
 .palette-choices button { flex: 1; min-width: 0; padding-inline: 5px; }
-.meter-options { display: flex; justify-content: center; margin-top: 9px; }
+.meter-options { display: grid; justify-items: center; gap: 7px; margin-top: 9px; }
 .meter-options .segments { width: min(100%, 236px); }
 .meter-options button { flex: 1; }
+.meter-options .meter-tones { width: 100%; }
+.meter-tones button { min-width: 0; padding-inline: 3px; white-space: nowrap; }
+.meter-glow { width: 100%; }
 .custom-options { display: grid; grid-template-columns: minmax(0, 1fr) minmax(42px, 16%); gap: 9px; margin-top: 10px; }
 .custom-options:has(#peak-swatch[hidden]) { grid-template-columns: minmax(0, 1fr); }
 .swatches { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }

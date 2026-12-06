@@ -1,6 +1,13 @@
 # Changelog
 
-All notable changes to vis_taskbar are documented in this file.
+This file records changes to Spectrum3K and its upstream project, vis_taskbar.
+
+## [0.1.1] - 2026-12-06
+
+- Added Green, Teal, Amber, and Ice blue Meter palettes for Retro and Gradient.
+- Added optional LED glow for Meter colors in the taskbar overlay and settings preview.
+- Added app and taskbar screenshots to the README.
+- Packaged the Windows release as a portable ZIP.
 
 ## [0.8.1] - 2026-04-01
 

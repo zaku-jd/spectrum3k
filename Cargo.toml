@@ -1,6 +1,6 @@
 [package]
 name = "spectrum3k"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Windows taskbar audio spectrum visualizer using WASAPI and Direct2D"
 authors = ["zaku-jd"]

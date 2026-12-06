@@ -75,6 +75,14 @@
           <div class="segments" role="group" aria-label="Meter colors">
             <button type="button" id="meter-retro">Retro</button><button type="button" id="meter-gradient">Gradient</button>
           </div>
+          <div class="segments meter-tones" role="group" aria-label="LED color">
+            <button type="button" data-meter-tone="classic">Classic</button>
+            <button type="button" data-meter-tone="green">Green</button>
+            <button type="button" data-meter-tone="teal">Teal</button>
+            <button type="button" data-meter-tone="amber">Amber</button>
+            <button type="button" data-meter-tone="ice_blue">Ice blue</button>
+          </div>
+          <label id="led-glow-row" class="row meter-glow" hidden><span>LED glow</span><input id="led_glow" class="switch" type="checkbox" role="switch"></label>
         </div>
         <div id="custom-options" class="custom-options">
           <div id="custom-swatches" class="swatches" role="group" aria-label="Custom colors, low to high"></div>
@@ -109,6 +117,7 @@
     </div>
   </main>
   <script type="application/json" id="defaults">/*APP_DEFAULTS*/</script>
+  <script type="application/json" id="meter-palettes">/*METER_PALETTES*/</script>
   <script>/*APP_SCRIPT*/</script>
 </body>
 </html>

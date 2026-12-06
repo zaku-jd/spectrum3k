@@ -1,4 +1,4 @@
-use crate::config::{Palette, Settings, VisRgb};
+use crate::config::{MeterTone, Palette, Settings, VisRgb};
 use crate::spectrum::{DISPLAY_VALUES, SpectrumInbox};
 use crate::taskbar::{self, Taskbar};
 use std::ffi::c_void;
@@ -206,23 +206,20 @@ impl Paint {
     }
 }
 
-fn meter_color(level: f32, gradient: bool) -> D2D1_COLOR_F {
-    const GREEN: VisRgb = VisRgb::new(0.14, 0.94, 0.21);
-    const YELLOW: VisRgb = VisRgb::new(1.0, 0.87, 0.10);
-    const RED: VisRgb = VisRgb::new(1.0, 0.16, 0.13);
+fn meter_color([low, middle, high]: [VisRgb; 3], level: f32, gradient: bool) -> D2D1_COLOR_F {
     if !gradient {
         return color(if level >= 0.82 {
-            RED
+            high
         } else if level >= 0.55 {
-            YELLOW
+            middle
         } else {
-            GREEN
+            low
         });
     }
     let (low, high, ratio) = if level < 0.55 {
-        (GREEN, YELLOW, level / 0.55)
+        (low, middle, level / 0.55)
     } else {
-        (YELLOW, RED, (level - 0.55) / 0.45)
+        (middle, high, (level - 0.55) / 0.45)
     };
     let mix = |a, b| a + (b - a) * ratio;
     color(VisRgb::new(
@@ -235,16 +232,153 @@ fn meter_color(level: f32, gradient: bool) -> D2D1_COLOR_F {
 #[derive(Default)]
 struct MeterPaint {
     solid: Option<ID2D1SolidColorBrush>,
+    glow: Option<LedGlow>,
     strip: Option<(ID2D1Bitmap, ID2D1BitmapBrush)>,
     pixels: Vec<u32>,
 }
 
-impl MeterPaint {
-    unsafe fn solid(&mut self, target: &ID2D1RenderTarget) -> Result<&ID2D1SolidColorBrush> {
-        if self.solid.is_none() {
-            self.solid = Some(target.CreateSolidColorBrush(&meter_color(0.0, false), None)?);
+const GLOW_TILE_WIDTH: usize = 32;
+const GLOW_TILE_HEIGHT: usize = 24;
+const GLOW_FACE_HALF_WIDTH: f32 = 10.0;
+const GLOW_FACE_HALF_HEIGHT: f32 = 6.0;
+const GLOW_BORDER: f32 = 6.0;
+const GLOW_ATLAS_COLUMNS: usize = 16;
+
+struct LedGlow {
+    bitmap: ID2D1Bitmap,
+    palette: (MeterTone, bool),
+}
+
+impl LedGlow {
+    unsafe fn new(target: &ID2D1RenderTarget, palette: (MeterTone, bool)) -> Result<Self> {
+        let width = GLOW_TILE_WIDTH * GLOW_ATLAS_COLUMNS;
+        let height = GLOW_TILE_HEIGHT * (256 / GLOW_ATLAS_COLUMNS);
+        let mut pixels = vec![0_u32; width * height];
+        let stops = palette.0.stops();
+        let profile: [(bool, f32); GLOW_TILE_WIDTH * GLOW_TILE_HEIGHT] =
+            std::array::from_fn(|index| {
+                let x = (index % GLOW_TILE_WIDTH) as f32 + 0.5 - GLOW_TILE_WIDTH as f32 * 0.5;
+                let y = (index / GLOW_TILE_WIDTH) as f32 + 0.5 - GLOW_TILE_HEIGHT as f32 * 0.5;
+                let dx = x.abs() - GLOW_FACE_HALF_WIDTH;
+                let dy = y.abs() - GLOW_FACE_HALF_HEIGHT;
+                let face = dx < 0.0 && dy < 0.0;
+                let strength = if face {
+                    (-0.5 * ((x / 3.3).powi(2) + (y / 3.0).powi(2))).exp()
+                } else {
+                    let distance = dx.max(0.0).hypot(dy.max(0.0)) / (GLOW_BORDER - 0.5);
+                    let falloff = distance * distance;
+                    (0.25 * (-18.0 * falloff).exp() + 0.12 * (-3.6 * falloff).exp())
+                        * (1.0 - distance).max(0.0)
+                };
+                (face, strength)
+            });
+        for value in 0..256 {
+            let level = value as f32 / 255.0;
+            let tint = meter_color(stops, level, palette.1);
+            let hotspot = 0.47 * level.powf(1.55);
+            let halo = 0.44 + level * 0.56;
+            let start = (value / GLOW_ATLAS_COLUMNS) * GLOW_TILE_HEIGHT * width
+                + (value % GLOW_ATLAS_COLUMNS) * GLOW_TILE_WIDTH;
+            for (index, (face, strength)) in profile.iter().copied().enumerate() {
+                let byte = |channel: f32| (channel * 255.0).round() as u8;
+                let pixel = if face {
+                    let whiten = hotspot * strength;
+                    let mix = |channel| byte(channel + (1.0 - channel) * whiten);
+                    [mix(tint.b), mix(tint.g), mix(tint.r), 255]
+                } else {
+                    let alpha = halo * strength;
+                    [
+                        byte(tint.b * alpha),
+                        byte(tint.g * alpha),
+                        byte(tint.r * alpha),
+                        byte(alpha),
+                    ]
+                };
+                let offset = index / GLOW_TILE_WIDTH * width + index % GLOW_TILE_WIDTH;
+                pixels[start + offset] = u32::from_le_bytes(pixel);
+            }
         }
-        Ok(self.solid.as_ref().unwrap())
+        let bitmap = target.CreateBitmap(
+            D2D_SIZE_U {
+                width: width as u32,
+                height: height as u32,
+            },
+            Some(pixels.as_ptr().cast()),
+            width as u32 * 4,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            },
+        )?;
+        Ok(Self { bitmap, palette })
+    }
+
+    unsafe fn draw(&self, target: &ID2D1RenderTarget, cell: D2D_RECT_F, value: i16, opacity: f32) {
+        let width = cell.right - cell.left;
+        let height = cell.bottom - cell.top;
+        // Crop the cached halo to the scale of the lamp. The face stays at the requested size.
+        let extent = (width.min(height) * 0.75).min(3.0);
+        let pad_x = (width * (GLOW_BORDER / (2.0 * GLOW_FACE_HALF_WIDTH))).min(extent);
+        let pad_y = (height * (GLOW_BORDER / (2.0 * GLOW_FACE_HALF_HEIGHT))).min(extent);
+        let source_half_width = GLOW_FACE_HALF_WIDTH * (1.0 + 2.0 * pad_x / width);
+        let source_half_height = GLOW_FACE_HALF_HEIGHT * (1.0 + 2.0 * pad_y / height);
+        let value = value.clamp(0, 255) as usize;
+        let source_x =
+            ((value % GLOW_ATLAS_COLUMNS) * GLOW_TILE_WIDTH) as f32 + GLOW_TILE_WIDTH as f32 * 0.5;
+        let source_y = ((value / GLOW_ATLAS_COLUMNS) * GLOW_TILE_HEIGHT) as f32
+            + GLOW_TILE_HEIGHT as f32 * 0.5;
+        let source = D2D_RECT_F {
+            left: source_x - source_half_width,
+            top: source_y - source_half_height,
+            right: source_x + source_half_width,
+            bottom: source_y + source_half_height,
+        };
+        let destination = D2D_RECT_F {
+            left: cell.left - pad_x,
+            top: cell.top - pad_y,
+            right: cell.right + pad_x,
+            bottom: cell.bottom + pad_y,
+        };
+        target.DrawBitmap(
+            &self.bitmap,
+            Some(&destination),
+            opacity,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            Some(&source),
+        );
+    }
+}
+
+impl MeterPaint {
+    unsafe fn column_brushes(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        settings: &Settings,
+        opacity: f32,
+    ) -> Result<(&ID2D1SolidColorBrush, Option<&LedGlow>)> {
+        if self.solid.is_none() {
+            self.solid = Some(target.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?);
+        }
+        let solid = self.solid.as_ref().unwrap();
+        solid.SetOpacity(opacity);
+        let glow = if settings.led && settings.led_glow {
+            let palette = (settings.meter_tone, settings.meter_gradient);
+            if self
+                .glow
+                .as_ref()
+                .is_none_or(|glow| glow.palette != palette)
+            {
+                self.glow = Some(LedGlow::new(target, palette)?);
+            }
+            self.glow.as_ref()
+        } else {
+            None
+        };
+        Ok((solid, glow))
     }
 
     unsafe fn contour(
@@ -252,6 +386,7 @@ impl MeterPaint {
         target: &ID2D1RenderTarget,
         width: u32,
         values: &StereoBins<'_>,
+        tone: MeterTone,
         gradient: bool,
     ) -> Result<&ID2D1BitmapBrush> {
         if self.strip.is_none() || self.pixels.len() != width as usize {
@@ -281,15 +416,20 @@ impl MeterPaint {
             self.pixels.resize(width as usize, 0);
         }
         // Match the horizontal cubic used by the outline. The one-row bitmap repeats vertically.
-        static RETRO: OnceLock<[u32; 256]> = OnceLock::new();
-        static GRADIENT: OnceLock<[u32; 256]> = OnceLock::new();
-        let table = if gradient { &GRADIENT } else { &RETRO }.get_or_init(|| {
-            std::array::from_fn(|level| {
-                let rgb = meter_color(level as f32 / 255.0, gradient);
-                let byte = |channel: f32| (channel * 255.0).round() as u8;
-                u32::from_le_bytes([byte(rgb.b), byte(rgb.g), byte(rgb.r), 255])
+        static TABLES: OnceLock<[[[u32; 256]; 2]; MeterTone::ALL.len()]> = OnceLock::new();
+        let tables = TABLES.get_or_init(|| {
+            MeterTone::ALL.map(|tone| {
+                let stops = tone.stops();
+                [false, true].map(|gradient| {
+                    std::array::from_fn(|level| {
+                        let rgb = meter_color(stops, level as f32 / 255.0, gradient);
+                        let byte = |channel: f32| (channel * 255.0).round() as u8;
+                        u32::from_le_bytes([byte(rgb.b), byte(rgb.g), byte(rgb.r), 255])
+                    })
+                })
             })
         });
+        let table = &tables[tone as usize][usize::from(gradient)];
         let last = values.len() - 1;
         for (x, pixel) in self.pixels.iter_mut().enumerate() {
             let position = (x as f32 + 0.5) * last as f32 / width as f32;
@@ -690,14 +830,13 @@ unsafe fn draw_spectrum(
         let bar_y = |value: i16| bottom - value as f32 * reach / 255.0;
         let opacity = gradient.GetOpacity() * if settings.led { 1.0 } else { 0.72 };
         gradient.SetOpacity(opacity);
-        let meter_brush = if settings.palette == Palette::Meter {
-            let brush = meter.solid(target)?;
-            brush.SetOpacity(opacity);
-            Some(brush)
+        let (meter_brush, glow) = if settings.palette == Palette::Meter {
+            let (brush, glow) = meter.column_brushes(target, settings, opacity)?;
+            (Some(brush), glow)
         } else {
-            None
+            (None, None)
         };
-        let retro_led = settings.led && meter_brush.is_some() && !settings.meter_gradient;
+        let meter_stops = settings.meter_tone.stops();
         let (desired, spacing) = settings.column_width_and_spacing();
         let count = (((width + spacing) / (desired.max(1.0) + spacing)).floor() as usize)
             .clamp(1, values.len());
@@ -729,7 +868,13 @@ unsafe fn draw_spectrum(
             if value > 0 {
                 let top = bar_y(value);
                 let fill: &ID2D1Brush = if let Some(brush) = meter_brush {
-                    brush.SetColor(&meter_color(value as f32 / 255.0, settings.meter_gradient));
+                    if glow.is_none() {
+                        brush.SetColor(&meter_color(
+                            meter_stops,
+                            value as f32 / 255.0,
+                            settings.meter_gradient,
+                        ));
+                    }
                     brush
                 } else {
                     if settings.palette == Palette::Custom {
@@ -745,15 +890,17 @@ unsafe fn draw_spectrum(
                         if bottom - top < offset + lit_height * 0.5 {
                             break;
                         }
-                        target.FillRectangle(
-                            &D2D_RECT_F {
-                                left,
-                                right,
-                                top: bottom - offset - lit_height,
-                                bottom: bottom - offset,
-                            },
-                            fill,
-                        );
+                        let rect = D2D_RECT_F {
+                            left,
+                            right,
+                            top: bottom - offset - lit_height,
+                            bottom: bottom - offset,
+                        };
+                        if let Some(glow) = glow {
+                            glow.draw(target, rect, value, opacity);
+                        } else {
+                            target.FillRectangle(&rect, fill);
+                        }
                         offset += cell + 1.0;
                     }
                 } else {
@@ -769,19 +916,25 @@ unsafe fn draw_spectrum(
                 }
             }
             if peak > 0 {
-                if retro_led {
-                    peak_brush.SetColor(&meter_color(peak as f32 / 255.0, false));
-                }
                 let cap_bottom = bar_y(peak) - cap_gap;
-                target.FillRectangle(
-                    &D2D_RECT_F {
-                        left,
-                        top: cap_bottom - cap_thickness,
-                        right,
-                        bottom: cap_bottom,
-                    },
-                    peak_brush,
-                );
+                let cap = D2D_RECT_F {
+                    left,
+                    top: cap_bottom - cap_thickness,
+                    right,
+                    bottom: cap_bottom,
+                };
+                if let Some(glow) = glow {
+                    glow.draw(target, cap, peak, opacity);
+                } else {
+                    if settings.led && meter_brush.is_some() {
+                        peak_brush.SetColor(&meter_color(
+                            meter_stops,
+                            peak as f32 / 255.0,
+                            settings.meter_gradient,
+                        ));
+                    }
+                    target.FillRectangle(&cap, peak_brush);
+                }
             }
         }
         return Ok(());
@@ -813,8 +966,13 @@ unsafe fn draw_spectrum(
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         if sink.Close().is_ok() {
             let fill: &ID2D1Brush = if settings.palette == Palette::Meter {
-                let strip =
-                    meter.contour(target, width as u32, &values, settings.meter_gradient)?;
+                let strip = meter.contour(
+                    target,
+                    width as u32,
+                    &values,
+                    settings.meter_tone,
+                    settings.meter_gradient,
+                )?;
                 strip.SetOpacity(gradient.GetOpacity());
                 strip
             } else {
@@ -1013,6 +1171,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_meter_tones_step_in_retro_and_interpolate_in_gradient() {
+        for tone in [
+            MeterTone::Green,
+            MeterTone::Teal,
+            MeterTone::Amber,
+            MeterTone::IceBlue,
+        ] {
+            let [low, middle, high] = tone.stops();
+            let rgb = |value: D2D1_COLOR_F| VisRgb::new(value.r, value.g, value.b);
+            assert_eq!(rgb(meter_color(tone.stops(), 0.3, false)), low);
+            assert_eq!(rgb(meter_color(tone.stops(), 0.6, false)), middle);
+            assert_eq!(rgb(meter_color(tone.stops(), 0.9, false)), high);
+            let blend = rgb(meter_color(tone.stops(), 0.275, true));
+            let expected = VisRgb::new(
+                (low.r + middle.r) * 0.5,
+                (low.g + middle.g) * 0.5,
+                (low.b + middle.b) * 0.5,
+            );
+            assert!((blend.r - expected.r).abs() < 0.0001);
+            assert!((blend.g - expected.g).abs() < 0.0001);
+            assert!((blend.b - expected.b).abs() < 0.0001);
+        }
+    }
+
+    #[test]
     fn stereo_join_keeps_each_channels_bins_in_both_directions() {
         let values = [20, 40, 60, 100, 120, 140];
         let displayed = |inverted| {
@@ -1168,6 +1351,7 @@ mod tests {
                 let settings = Settings {
                     bars,
                     led,
+                    led_glow: false,
                     show_peaks: false,
                     palette: Palette::Meter,
                     meter_gradient,
@@ -1208,7 +1392,79 @@ mod tests {
                     "quiet column is green"
                 );
                 if led {
-                    assert_eq!(pixel(center, 36), 0, "LED gap");
+                    assert_eq!(pixel(center, 36) >> 24, 0, "flat LEDs have clear gaps");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn led_glow_adds_a_soft_edge_and_a_bright_center_only_when_enabled() -> Result<()> {
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let target = factory.CreateDCRenderTarget(&Renderer::target_properties(
+                D2D1_ALPHA_MODE_PREMULTIPLIED,
+            ))?;
+            let (width, height) = (80, 40);
+            let surface = DibSurface::new(SIZE {
+                cx: width,
+                cy: height,
+            })?;
+            target.BindDC(
+                surface.dc,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                },
+            )?;
+            let mut paint = Paint::default();
+            for led_glow in [false, true] {
+                let settings = Settings {
+                    led: true,
+                    led_glow,
+                    show_peaks: false,
+                    palette: Palette::Meter,
+                    meter_tone: MeterTone::Teal,
+                    led_width: 8,
+                    led_spacing: 2,
+                    ..Settings::default()
+                };
+                let (fill, peaks, meter) = paint.brushes(&target, &settings, 1.0)?;
+                target.BeginDraw();
+                target.Clear(Some(&D2D1_COLOR_F::default()));
+                draw_spectrum(
+                    &target,
+                    &factory,
+                    fill,
+                    peaks,
+                    meter,
+                    &[219; 16],
+                    &[0; 16],
+                    width as f32,
+                    height as f32,
+                    height as f32,
+                    &settings,
+                )?;
+                target.EndDraw(None, None)?;
+                GdiFlush();
+                let pixel = |x, y| *surface.pixels.add((y * width + x) as usize);
+                let red = |pixel: u32| (pixel >> 16) & 255;
+                let center = pixel(35, 38);
+                let gap_alpha = pixel(35, 36) >> 24;
+                assert_eq!(center >> 24, 255);
+                assert_eq!(pixel(35, 0) >> 24, 0, "light stays local to the lit rows");
+                if led_glow {
+                    assert!(red(center) > red(pixel(31, 38)) + 30);
+                    assert!(
+                        (1..100).contains(&gap_alpha),
+                        "glow alpha in gap: {gap_alpha}"
+                    );
+                } else {
+                    assert_eq!(red(center), 8);
+                    assert_eq!(gap_alpha, 0);
                 }
             }
         }
@@ -1238,6 +1494,7 @@ mod tests {
             )?;
             let settings = Settings {
                 led: true,
+                led_glow: false,
                 palette: Palette::Meter,
                 peak_thickness: 2.0,
                 led_spacing: 0,

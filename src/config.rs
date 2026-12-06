@@ -39,6 +39,49 @@ pub enum Palette {
     Mono,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeterTone {
+    #[default]
+    Classic,
+    Green,
+    Teal,
+    Amber,
+    IceBlue,
+}
+
+impl MeterTone {
+    pub const ALL: [Self; 5] = [
+        Self::Classic,
+        Self::Green,
+        Self::Teal,
+        Self::Amber,
+        Self::IceBlue,
+    ];
+
+    pub fn stops(self) -> [VisRgb; 3] {
+        let rgb = |(red, green, blue)| {
+            VisRgb::new(
+                red as f32 / 255.0,
+                green as f32 / 255.0,
+                blue as f32 / 255.0,
+            )
+        };
+        match self {
+            Self::Classic => [
+                VisRgb::new(0.14, 0.94, 0.21),
+                VisRgb::new(1.0, 0.87, 0.10),
+                VisRgb::new(1.0, 0.16, 0.13),
+            ],
+            // Yellow-green and amber indicator lamps, and two fluorescent-display tints.
+            Self::Green => [(85, 166, 0), (129, 222, 0), (172, 255, 8)].map(rgb),
+            Self::Teal => [(0, 158, 109), (0, 226, 166), (8, 255, 204)].map(rgb),
+            Self::Amber => [(195, 66, 0), (253, 119, 1), (255, 169, 18)].map(rgb),
+            Self::IceBlue => [(0, 111, 200), (0, 169, 253), (6, 207, 255)].map(rgb),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -57,6 +100,8 @@ pub struct Settings {
     pub led: bool,
     pub palette: Palette,
     pub meter_gradient: bool,
+    pub meter_tone: MeterTone,
+    pub led_glow: bool,
     #[serde(rename = "mono_color", skip_serializing)]
     pub(crate) legacy_mono_color: Option<VisRgb>,
     pub custom_colors: Vec<VisRgb>,
@@ -91,6 +136,8 @@ impl Default for Settings {
             led: false,
             palette: Palette::Custom,
             meter_gradient: false,
+            meter_tone: MeterTone::Classic,
+            led_glow: true,
             legacy_mono_color: None,
             custom_colors: Vec::new(),
             custom_peak_color: true,
@@ -271,10 +318,12 @@ mod tests {
             auto_level: true,
             palette: Palette::Custom,
             custom_colors: vec![VisRgb::new(0.0, 0.8, 0.2), VisRgb::new(1.0, 0.5, 0.0)],
+            meter_tone: MeterTone::Teal,
             custom_peak_color: false,
             led_width: 12,
             led_spacing: 4,
             led_height: 5,
+            led_glow: false,
             show_peaks: false,
             ..Settings::default()
         };
