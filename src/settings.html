@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; img-src data:">
+  <title>Spectrum3K settings</title>
+  <style>/*APP_STYLE*/</style>
+</head>
+<body>
+  <main class="settings">
+    <header class="overview">
+      <figure class="taskbar" aria-label="Windows taskbar preview">
+        <img id="taskbar-image" alt="" hidden>
+        <div class="taskbar-ui" aria-hidden="true">
+          <div class="apps">
+            <span class="start"><i></i><i></i><i></i><i></i></span>
+            <span class="shell-icon search">&#xe721;</span>
+            <span class="shell-icon task-view">&#xe7c4;</span>
+            <span class="real-icons" id="real-icons"></span>
+          </div>
+          <div class="system"><span class="shell-icon">&#xe70e;</span><span class="shell-icon">&#xe701;</span><span class="shell-icon">&#xe767;</span><span id="clock"></span></div>
+        </div>
+        <canvas id="spectrum" aria-hidden="true"></canvas>
+      </figure>
+    </header>
+
+    <div class="controls">
+      <section class="section" aria-labelledby="visualizer-label">
+        <h2 id="visualizer-label">Visualizer</h2>
+        <div class="row">
+          <span id="style-label">Style</span>
+          <div class="segments" role="group" aria-labelledby="style-label">
+            <button type="button" id="bars" aria-pressed="false">Bars</button>
+            <button type="button" id="smooth" aria-pressed="true">Smooth</button>
+            <button type="button" id="led" aria-pressed="false">LED</button>
+          </div>
+        </div>
+        <div class="row">
+          <span id="scale-label">Level scale</span>
+          <div class="segments" role="group" aria-labelledby="scale-label">
+            <button type="button" id="punch" aria-pressed="true">Punch</button>
+            <button type="button" id="decibel" aria-pressed="false" title="Makes quiet bands easier to see">Decibel</button>
+          </div>
+        </div>
+        <label class="row slider"><span>Gain</span><input id="gain" type="range" min="0.5" max="10" step="0.1"><output for="gain"></output></label>
+        <label class="row slider"><span>Opacity</span><input id="spectrum_opacity" type="range" min="0" max="100" step="1"><output for="spectrum_opacity"></output></label>
+        <label class="row slider"><span>Maximum height</span><input id="max_height_percent" type="range" min="1" max="100" step="1"><output for="max_height_percent"></output></label>
+        <div class="row slider peaks-row">
+          <label><span>Peaks</span><input id="show_peaks" class="switch" type="checkbox" role="switch"></label>
+          <input id="peak_thickness" type="range" min="0.5" max="5" step="0.5" aria-label="Peak thickness"><output for="peak_thickness"></output>
+        </div>
+        <label class="row"><span>Invert direction</span><input id="invert_direction" class="switch" type="checkbox" role="switch"></label>
+        <div id="bar-geometry" hidden>
+          <label class="row slider"><span>Bar width</span><input id="bar_width" type="range" min="0" max="32" step="1"><output for="bar_width"></output></label>
+          <label class="row slider"><span>Bar spacing</span><input id="bar_spacing" type="range" min="0" max="16" step="1"><output for="bar_spacing"></output></label>
+        </div>
+        <div id="led-geometry" hidden>
+          <label class="row slider"><span>LED width</span><input id="led_width" type="range" min="0" max="32" step="1"><output for="led_width"></output></label>
+          <label class="row slider"><span>LED spacing</span><input id="led_spacing" type="range" min="0" max="16" step="1"><output for="led_spacing"></output></label>
+          <label class="row slider"><span>LED height</span><input id="led_height" type="range" min="1" max="12" step="1"><output for="led_height"></output></label>
+        </div>
+      </section>
+
+      <section class="section colors" aria-labelledby="colors-label">
+        <div class="palette-heading">
+          <h2 id="colors-label">Colors</h2>
+          <div class="segments palette-choices" role="group" aria-label="Palette">
+            <button type="button" data-palette="custom">Custom</button>
+            <button type="button" data-palette="meter">Meter</button>
+            <button type="button" data-palette="rainbow">Rainbow</button>
+          </div>
+        </div>
+        <div id="meter-options" class="meter-options" hidden>
+          <div class="segments" role="group" aria-label="Meter colors">
+            <button type="button" id="meter-retro">Retro</button><button type="button" id="meter-gradient">Gradient</button>
+          </div>
+        </div>
+        <div id="custom-options" class="custom-options">
+          <div id="custom-swatches" class="swatches" role="group" aria-label="Custom colors, low to high"></div>
+          <div id="peak-swatch" class="peak-swatch" role="group" aria-label="Custom peak color"></div>
+        </div>
+        <div id="color-editor" class="color-editor" hidden>
+          <button type="button" id="color-plane" class="color-plane" aria-label="Saturation and brightness. Use left and right for saturation, up and down for brightness."><i></i></button>
+          <div class="hue"><label for="hue">Hue</label><input id="hue" type="range" min="0" max="359" step="1" value="0"><output id="hex-color" for="hue"></output><button type="button" id="done">Done</button></div>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="audio-label">
+        <h2 id="audio-label">Audio settings</h2>
+        <div class="row audio-actions">
+          <label title="Adjust the display to compensate for changes in playback level"><span>Auto level</span><input id="auto_level" class="switch" type="checkbox" role="switch"></label>
+          <div class="capture-action"><button type="button" class="restart" id="restart">Restart audio capture</button></div>
+        </div>
+        <label class="row slider"><span>Refresh interval</span><input id="sleep_time_ms" type="range" min="1" max="100" step="1"><output for="sleep_time_ms"></output></label>
+      </section>
+      <p class="error" id="error" role="status" hidden></p>
+      <footer class="footer">
+        <button type="button" id="reset-visuals" title="Restore the visualizer and colors to their defaults">Reset visuals</button>
+        <div class="repo-credit">
+          <span>Made by <strong>@zaku-jd</strong></span>
+          <a id="github" href="APP_REPO_URL" aria-label="Spectrum3K on GitHub" title="Spectrum3K on GitHub">
+          <svg width="20" height="20" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.65 7.65 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+          </svg>
+          </a>
+        </div>
+      </footer>
+    </div>
+  </main>
+  <script type="application/json" id="defaults">/*APP_DEFAULTS*/</script>
+  <script>/*APP_SCRIPT*/</script>
+</body>
+</html>

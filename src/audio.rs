@@ -1,20 +1,15 @@
 use crate::config::Settings;
-use crate::renderer::SpectrumFrame;
-use crate::spectrum::Spectrum;
-
-use crossbeam_channel::Sender;
+use crate::spectrum::{Spectrum, SpectrumInbox, SpectrumOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-
-use windows::core::*;
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
+use windows::core::*;
 
-const FFT_SIZE: usize = 256;
-
-/// Captures system audio via WASAPI loopback and sends spectrum frames.
+/// Captures shared-mode WASAPI loopback and analyzes every frame of every packet.
 pub fn audio_thread(
-    frame_tx: Sender<SpectrumFrame>,
+    inbox: Arc<Mutex<SpectrumInbox>>,
     stop: Arc<AtomicBool>,
     settings: Arc<Mutex<Settings>>,
 ) {
@@ -24,202 +19,207 @@ pub fn audio_thread(
             log::error!("CoInitializeEx failed: {hr:?}");
             return;
         }
-
-        match run_capture(&frame_tx, &stop, &settings) {
-            Ok(()) => log::info!("Audio capture thread exiting normally"),
-            Err(e) => log::error!("Audio capture failed: {e}"),
+        if let Err(error) = run_capture(&inbox, &stop, &settings) {
+            log::error!("Audio capture failed: {error}");
         }
-
         CoUninitialize();
     }
 }
 
+struct MixFormat(*mut WAVEFORMATEX);
+impl Drop for MixFormat {
+    fn drop(&mut self) {
+        unsafe { CoTaskMemFree(Some(self.0.cast())) }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    Float,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+}
+
+struct Format {
+    encoding: Encoding,
+    channels: usize,
+    frame_bytes: usize,
+    sample_bytes: usize,
+    sample_rate: u32,
+}
+
+impl Format {
+    unsafe fn parse(format: *const WAVEFORMATEX) -> Result<Self> {
+        let basic = &*format;
+        let tag = match basic.wFormatTag {
+            0xfffe if basic.cbSize >= 22 => {
+                let subtype = (*format.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat;
+                let base = GUID::from_u128(0x00000000_0000_0010_8000_00aa00389b71);
+                if subtype.to_u128() & u128::MAX.wrapping_shr(32) != base.to_u128() {
+                    return Err(Error::new(E_INVALIDARG, "Unsupported audio subtype"));
+                }
+                subtype.data1 as u16
+            }
+            other => other,
+        };
+        let encoding = match (tag, basic.wBitsPerSample) {
+            (3, 32) => Encoding::Float,
+            (1, 16) => Encoding::Pcm16,
+            (1, 24) => Encoding::Pcm24,
+            (1, 32) => Encoding::Pcm32,
+            _ => return Err(Error::new(E_INVALIDARG, "Unsupported audio sample format")),
+        };
+        let channels = basic.nChannels as usize;
+        let frame_bytes = basic.nBlockAlign as usize;
+        let sample_bytes = basic.wBitsPerSample as usize / 8;
+        let sample_rate = basic.nSamplesPerSec;
+        if channels == 0 || channels * sample_bytes != frame_bytes || sample_rate < 8_000 {
+            return Err(Error::new(E_INVALIDARG, "Invalid audio format"));
+        }
+        Ok(Self {
+            encoding,
+            channels,
+            frame_bytes,
+            sample_bytes,
+            sample_rate,
+        })
+    }
+
+    fn stereo(&self, frame: &[u8]) -> [f32; 2] {
+        let read = |offset: usize| {
+            let bytes = &frame[offset..offset + self.sample_bytes];
+            match self.encoding {
+                Encoding::Float => f32::from_le_bytes(bytes.try_into().unwrap()),
+                Encoding::Pcm16 => i16::from_le_bytes(bytes.try_into().unwrap()) as f32 / 32_768.0,
+                Encoding::Pcm24 => {
+                    i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) as f32 / 2_147_483_648.0
+                }
+                Encoding::Pcm32 => {
+                    i32::from_le_bytes(bytes.try_into().unwrap()) as f32 / 2_147_483_648.0
+                }
+            }
+        };
+        let left = read(0);
+        [
+            left,
+            if self.channels == 1 {
+                left
+            } else {
+                read(self.sample_bytes)
+            },
+        ]
+    }
+}
+
 unsafe fn run_capture(
-    frame_tx: &Sender<SpectrumFrame>,
-    stop: &Arc<AtomicBool>,
-    settings: &Arc<Mutex<Settings>>,
+    inbox: &Mutex<SpectrumInbox>,
+    stop: &AtomicBool,
+    settings: &Mutex<Settings>,
 ) -> Result<()> {
-    // Get default render device for loopback
-    let enumerator: IMMDeviceEnumerator =
-        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+    if let Err(error) = wake_audio_engine(&device) {
+        log::debug!("Audio engine warm-up skipped: {error}");
+    }
 
-    // Stuttering fix: open a render client briefly
-    stuttering_fix(&device)?;
-
-    // Open loopback capture
-    let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-    let mix_format = audio_client.GetMixFormat()?;
-    let wfx = &*mix_format;
-
-    let channels = wfx.nChannels as usize;
-    let block_align = wfx.nBlockAlign as usize;
-
-    // Copy packed fields to avoid unaligned reference
-    let sample_rate = { wfx.nSamplesPerSec };
-    let bits_per_sample = { wfx.wBitsPerSample };
+    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+    let format = MixFormat(client.GetMixFormat()?);
+    let format_info = Format::parse(format.0)?;
     log::info!(
-        "Audio format: {}ch, {}Hz, {} bits, block_align={}",
-        channels,
-        sample_rate,
-        bits_per_sample,
-        block_align
+        "Audio: {} channels at {} Hz",
+        format_info.channels,
+        format_info.sample_rate
     );
-
-    audio_client.Initialize(
+    client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_LOOPBACK,
         0,
         0,
-        mix_format,
+        format.0,
         None,
     )?;
+    let capture: IAudioCaptureClient = client.GetService()?;
+    client.Start()?;
 
-    let capture_client: IAudioCaptureClient = audio_client.GetService()?;
-    audio_client.Start()?;
-
-    let cfg = settings.lock().unwrap().clone();
-    let mut spectrum_left = Spectrum::with_window(FFT_SIZE, cfg.window_type);
-    let mut spectrum_right = Spectrum::with_window(FFT_SIZE, cfg.window_type);
-    let bin_size = spectrum_left.bin_size();
-    let sample_rate = { wfx.nSamplesPerSec } as f32;
-
-    // Accumulation buffer for interleaved float samples
-    let samples_needed = FFT_SIZE * channels;
-    let mut sample_buf: Vec<f32> = Vec::with_capacity(samples_needed);
-
-    while !stop.load(Ordering::Relaxed) {
-        // Small sleep to let buffer fill
-        std::thread::sleep(std::time::Duration::from_millis(5));
-
-        // Check for settings changes
-        if let Ok(s) = settings.try_lock() {
-            spectrum_left.set_window_type(s.window_type);
-            spectrum_right.set_window_type(s.window_type);
-        }
-
-        loop {
-            let mut data_ptr = std::ptr::null_mut();
-            let mut num_frames = 0u32;
-            let mut flags = 0u32;
-
-            let hr = capture_client.GetBuffer(
-                &mut data_ptr,
-                &mut num_frames,
-                &mut flags,
-                None,
-                None,
-            );
-            if hr.is_err() {
-                break;
-            }
-
-            if num_frames == 0 {
-                let _ = capture_client.ReleaseBuffer(0);
-                break;
-            }
-
-            // Convert raw bytes to f32 samples
-            let total_samples = num_frames as usize * channels;
-            let float_slice =
-                std::slice::from_raw_parts(data_ptr as *const f32, total_samples);
-
-            for &s in float_slice {
-                if sample_buf.len() < samples_needed {
-                    sample_buf.push(s);
+    let mut analyzer = Spectrum::new(format_info.sample_rate);
+    let result = (|| {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let options = SpectrumOptions::from(&*settings.lock().unwrap());
+            let mut captured = SpectrumInbox::default();
+            while capture.GetNextPacketSize()? > 0 && !stop.load(Ordering::Relaxed) {
+                let mut data = std::ptr::null_mut();
+                let mut count = 0;
+                let mut flags = 0;
+                capture.GetBuffer(&mut data, &mut count, &mut flags, None, None)?;
+                if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
+                    analyzer.reset();
                 }
-            }
-
-            let _ = capture_client.ReleaseBuffer(num_frames);
-
-            // Once we have enough samples, process FFT
-            if sample_buf.len() >= samples_needed {
-                let cfg = settings.lock().unwrap().clone();
-                let left_mags = spectrum_left.process(&sample_buf, 0, channels);
-                let right_mags = if channels >= 2 {
-                    spectrum_right.process(&sample_buf, 1, channels)
-                } else {
-                    left_mags
-                };
-
-                // Apply frequency cutoff and optional log spread
-                let cutoff_bin = ((cfg.freq_cutoff_hz as f32 / sample_rate) * FFT_SIZE as f32)
-                    .ceil() as usize;
-                let usable_bins = cutoff_bin.min(bin_size);
-                let output_size = bin_size; // keep same output size for renderer
-
-                let mut values = vec![0u8; output_size * 2];
-
-                if cfg.log_spread && usable_bins > 1 {
-                    // Log-spread: map output_size bars to usable_bins FFT bins
-                    // t^1.15 — very gentle curve
-                    for out in 0..output_size {
-                        let t0 = out as f32 / output_size as f32;
-                        let t1 = (out + 1) as f32 / output_size as f32;
-                        let start = (t0.powf(1.15) * usable_bins as f32) as usize;
-                        let end = ((t1.powf(1.15) * usable_bins as f32) as usize).max(start + 1).min(usable_bins);
-
-                        let left_val = merge_bins(left_mags, start, end, cfg.bin_merge);
-                        let right_val = merge_bins(right_mags, start, end, cfg.bin_merge);
-
-                        values[out] = (left_val * cfg.gain * 255.0).min(255.0) as u8;
-                        values[out + output_size] = (right_val * cfg.gain * 255.0).min(255.0) as u8;
-                    }
-                } else {
-                    // Linear: direct mapping with cutoff
-                    for i in 0..output_size {
-                        if i < usable_bins {
-                            values[i] = (left_mags[i] * cfg.gain * 255.0).min(255.0) as u8;
-                            values[i + output_size] = (right_mags[i] * cfg.gain * 255.0).min(255.0) as u8;
+                if count != 0 {
+                    if data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                        for _ in 0..count {
+                            if let Some(frame) = analyzer.push([0.0; 2], options) {
+                                captured.push(frame);
+                            }
+                        }
+                    } else {
+                        let packet = std::slice::from_raw_parts(
+                            data,
+                            count as usize * format_info.frame_bytes,
+                        );
+                        for frame in packet.chunks_exact(format_info.frame_bytes) {
+                            if let Some(frame) = analyzer.push(format_info.stereo(frame), options) {
+                                captured.push(frame);
+                            }
                         }
                     }
                 }
-
-                let _ = frame_tx.try_send(SpectrumFrame { values });
-                sample_buf.clear();
+                capture.ReleaseBuffer(count)?;
+                if count == 0 {
+                    break;
+                }
+            }
+            if let Some(frame) = captured.take() {
+                inbox.lock().unwrap().push(frame);
             }
         }
-    }
-
-    audio_client.Stop()?;
-    Ok(())
+        Ok(())
+    })();
+    let stopped = client.Stop();
+    result.and(stopped)
 }
 
-/// The "stuttering fix" from the original C++ code:
-/// Open a render client briefly to kick-start the audio engine.
-unsafe fn stuttering_fix(device: &IMMDevice) -> Result<()> {
+unsafe fn wake_audio_engine(device: &IMMDevice) -> Result<()> {
     let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-    let format = client.GetMixFormat()?;
-
+    let format = MixFormat(client.GetMixFormat()?);
     client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_NOPERSIST,
-        10_000_000, // 1 second in 100ns units
+        10_000_000,
         0,
-        format,
+        format.0,
         None,
     )?;
-
-    let buf_size = client.GetBufferSize()?;
+    let frames = client.GetBufferSize()?;
     let render: IAudioRenderClient = client.GetService()?;
-    let data = render.GetBuffer(buf_size)?;
-    render.ReleaseBuffer(buf_size, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
-
-    // Don't start, just release
-    let _ = data;
-    Ok(())
+    render.GetBuffer(frames)?;
+    render.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
 }
 
-fn merge_bins(mags: &[f32], start: usize, end: usize, mode: crate::config::BinMergeMode) -> f32 {
-    if start >= end || start >= mags.len() { return 0.0; }
-    let end = end.min(mags.len());
-    match mode {
-        crate::config::BinMergeMode::Max => {
-            mags[start..end].iter().cloned().fold(0.0f32, f32::max)
-        }
-        crate::config::BinMergeMode::Average => {
-            let sum: f32 = mags[start..end].iter().sum();
-            sum / (end - start) as f32
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcm_packet_decodes_stereo_and_sign_extends_24_bit() {
+        let fmt = Format {
+            encoding: Encoding::Pcm24,
+            channels: 2,
+            frame_bytes: 6,
+            sample_bytes: 3,
+            sample_rate: 48_000,
+        };
+        assert_eq!(fmt.stereo(&[0, 0, 0x80, 0, 0, 0x40]), [-1.0, 0.5]);
     }
 }

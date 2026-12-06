@@ -3,6 +3,7 @@
 
 mod audio;
 mod config;
+mod preview_icons;
 mod renderer;
 mod spectrum;
 mod taskbar;
@@ -10,79 +11,100 @@ mod tray;
 mod ui;
 
 use config::Settings;
+use spectrum::{DISPLAY_VALUES, SpectrumInbox};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+struct Session {
+    stop: Arc<AtomicBool>,
+    audio: JoinHandle<()>,
+    render: JoinHandle<()>,
+}
+
+impl Session {
+    fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.render.join();
+        let _ = self.audio.join();
+    }
+}
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_millis()
         .init();
 
-    log::info!("vis_taskbar starting");
+    log::info!("Spectrum3K starting");
 
     let settings = Arc::new(Mutex::new(Settings::load()));
     let is_running = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(AtomicBool::new(false));
+    let active = Rc::new(RefCell::new(None::<Session>));
 
-    let (frame_tx, frame_rx) = crossbeam_channel::bounded(2);
     let shared_falloff = Arc::new(Mutex::new(renderer::SharedFalloff {
-        falloff: vec![0i16; 256],
-        peaks: vec![0i16; 256],
+        falloff: vec![0i16; DISPLAY_VALUES],
+        peaks: vec![0i16; DISPLAY_VALUES],
+        taskbar_size: None,
     }));
 
     // Start audio + render
     let start = {
         let settings = settings.clone();
         let is_running = is_running.clone();
-        let stop = stop.clone();
-        let frame_tx = frame_tx.clone();
-        let frame_rx = frame_rx.clone();
+        let active = active.clone();
         let shared_falloff = shared_falloff.clone();
 
         move || {
-            if is_running.load(Ordering::Relaxed) {
+            if active.borrow().is_some() {
                 return;
             }
-            stop.store(false, Ordering::Relaxed);
-            is_running.store(true, Ordering::Relaxed);
+            let stop = Arc::new(AtomicBool::new(false));
+            let inbox = Arc::new(Mutex::new(SpectrumInbox::default()));
+            let capture_inbox = inbox.clone();
 
             // Audio thread — sends directly to renderer
             let stop_a = stop.clone();
-            let tx = frame_tx.clone();
             let settings_a = settings.clone();
-            std::thread::Builder::new()
+            let audio = std::thread::Builder::new()
                 .name("audio-capture".into())
                 .spawn(move || {
-                    audio::audio_thread(tx, stop_a, settings_a);
+                    audio::audio_thread(capture_inbox, stop_a, settings_a);
                 })
                 .expect("Failed to spawn audio thread");
 
             // Render thread
             let stop_r = stop.clone();
             let settings_r = settings.clone();
-            let is_running_r = is_running.clone();
-            let rx = frame_rx.clone();
-
             let sf = shared_falloff.clone();
-            std::thread::Builder::new()
+            let render = std::thread::Builder::new()
                 .name("renderer".into())
                 .spawn(move || {
-                    if let Some(tb) = taskbar::TaskbarInfo::locate() {
-                        renderer::render_loop(rx, settings_r, stop_r, &tb, sf);
-                    } else {
-                        log::error!("Failed to locate taskbar");
-                    }
-                    is_running_r.store(false, Ordering::Relaxed);
+                    renderer::render_loop(inbox, settings_r, stop_r, sf);
                 })
                 .expect("Failed to spawn render thread");
+            *active.borrow_mut() = Some(Session {
+                stop,
+                audio,
+                render,
+            });
+            is_running.store(true, Ordering::Relaxed);
         }
     };
 
     let stop_fn = {
-        let stop = stop.clone();
+        let active = active.clone();
         let is_running = is_running.clone();
+        let shared_falloff = shared_falloff.clone();
         move || {
-            stop.store(true, Ordering::Relaxed);
+            if let Some(session) = active.borrow_mut().take() {
+                session.stop();
+            }
+            if let Ok(mut shared) = shared_falloff.lock() {
+                shared.falloff.fill(0);
+                shared.peaks.fill(0);
+            }
             is_running.store(false, Ordering::Relaxed);
         }
     };
@@ -100,6 +122,8 @@ fn main() {
     );
 
     // Cleanup
-    stop.store(true, Ordering::Relaxed);
-    log::info!("vis_taskbar exiting");
+    if let Some(session) = active.borrow_mut().take() {
+        session.stop();
+    }
+    log::info!("Spectrum3K exiting");
 }

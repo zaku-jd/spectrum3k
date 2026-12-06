@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// RGB color with components in 0.0..=1.0 range.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VisRgb {
     pub r: f32,
     pub g: f32,
@@ -14,125 +13,215 @@ impl VisRgb {
         Self { r, g, b }
     }
 
-    /// Pack to Win32 COLORREF (0x00BBGGRR).
-    pub fn to_colorref(self) -> u32 {
-        let r = (self.r * 255.0) as u32;
-        let g = (self.g * 255.0) as u32;
-        let b = (self.b * 255.0) as u32;
-        r | (g << 8) | (b << 16)
-    }
-
-    /// Unpack from Win32 COLORREF.
-    pub fn from_colorref(cr: u32) -> Self {
-        Self {
-            r: (cr & 0xFF) as f32 / 255.0,
-            g: ((cr >> 8) & 0xFF) as f32 / 255.0,
-            b: ((cr >> 16) & 0xFF) as f32 / 255.0,
-        }
+    fn normalize(&mut self, fallback: Self) {
+        self.r = safe_range(self.r, 0.0, 1.0, fallback.r);
+        self.g = safe_range(self.g, 0.0, 1.0, fallback.g);
+        self.b = safe_range(self.b, 0.0, 1.0, fallback.b);
     }
 }
 
-/// FFT window function type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WindowType {
-    Hann,
-    Hamming,
-    BlackmanHarris,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpectrumScale {
+    #[default]
+    Punch,
+    Decibel,
 }
 
-impl Default for WindowType {
-    fn default() -> Self {
-        Self::Hann
-    }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Palette {
+    #[default]
+    Custom,
+    Meter,
+    Rainbow,
+    #[serde(skip_serializing)]
+    Mono,
 }
 
-/// How to merge FFT bins when multiple map to one display bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BinMergeMode {
-    Max,
-    Average,
-}
-
-impl Default for BinMergeMode {
-    fn default() -> Self {
-        Self::Max
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub color_top: VisRgb,
     pub color_bottom: VisRgb,
     pub color_peaks: VisRgb,
-    pub step_multiplier: u32,
     pub sleep_time_ms: u32,
     pub bars: bool,
-    #[serde(default)]
     pub invert_direction: bool,
-    #[serde(default)]
-    pub window_type: WindowType,
-    #[serde(default = "default_freq_cutoff")]
-    pub freq_cutoff_hz: u32,
-    #[serde(default)]
-    pub bin_merge: BinMergeMode,
-    #[serde(default = "default_log_spread")]
-    pub log_spread: bool,
-    #[serde(default = "default_gain")]
     pub gain: f32,
-    #[serde(default = "default_opacity")]
-    pub opacity: f32,
+    pub spectrum_scale: SpectrumScale,
+    pub auto_level: bool,
+    pub spectrum_opacity: f32,
+    pub max_height_percent: u32,
+    pub peak_thickness: f32,
+    pub led: bool,
+    pub palette: Palette,
+    pub meter_gradient: bool,
+    #[serde(rename = "mono_color", skip_serializing)]
+    pub(crate) legacy_mono_color: Option<VisRgb>,
+    pub custom_colors: Vec<VisRgb>,
+    pub custom_peak_color: bool,
+    pub show_peaks: bool,
+    pub bar_width: u32,
+    pub bar_spacing: u32,
+    pub led_width: u32,
+    pub led_spacing: u32,
+    pub led_height: u32,
 }
 
-fn default_freq_cutoff() -> u32 { 18000 }
-fn default_log_spread() -> bool { false }
-fn default_gain() -> f32 { 6.0 }
-fn default_opacity() -> f32 { 0.5 }
+const DEFAULT_GAIN: f32 = 10.0;
+const DEFAULT_OPACITY: f32 = 0.5;
+const DEFAULT_PEAK_THICKNESS: f32 = 1.0;
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            color_top: VisRgb::new(1.0, 1.0, 0.0),    // yellow
-            color_bottom: VisRgb::new(1.0, 0.0, 0.0),  // red
-            color_peaks: VisRgb::new(1.0, 1.0, 1.0),   // white
-            step_multiplier: 1,
+            color_top: VisRgb::new(1.0, 1.0, 1.0),
+            color_bottom: VisRgb::new(0.0, 0.0, 0.0),
+            color_peaks: VisRgb::new(1.0, 1.0, 1.0),
             sleep_time_ms: 15,
             bars: false,
             invert_direction: false,
-            window_type: WindowType::Hann,
-            freq_cutoff_hz: 18000,
-            bin_merge: BinMergeMode::Max,
-            log_spread: false,
-            gain: 6.0,
-            opacity: 0.5,
+            gain: DEFAULT_GAIN,
+            spectrum_scale: SpectrumScale::Punch,
+            auto_level: false,
+            spectrum_opacity: DEFAULT_OPACITY,
+            max_height_percent: 50,
+            peak_thickness: DEFAULT_PEAK_THICKNESS,
+            led: false,
+            palette: Palette::Custom,
+            meter_gradient: false,
+            legacy_mono_color: None,
+            custom_colors: Vec::new(),
+            custom_peak_color: true,
+            show_peaks: true,
+            bar_width: 0,
+            bar_spacing: 1,
+            led_width: 0,
+            led_spacing: 2,
+            led_height: 3,
         }
     }
 }
 
+fn safe_range(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
 impl Settings {
-    fn config_path() -> PathBuf {
-        let exe = std::env::current_exe().unwrap_or_default();
-        exe.with_extension("toml")
+    pub fn gain(&self) -> f32 {
+        safe_range(self.gain, 0.5, 10.0, DEFAULT_GAIN)
+    }
+    pub fn spectrum_opacity(&self) -> f32 {
+        safe_range(self.spectrum_opacity, 0.0, 1.0, DEFAULT_OPACITY)
+    }
+    pub fn max_height_percent(&self) -> u32 {
+        self.max_height_percent.clamp(1, 100)
+    }
+    pub fn peak_thickness(&self) -> f32 {
+        safe_range(self.peak_thickness, 0.5, 5.0, DEFAULT_PEAK_THICKNESS)
+    }
+
+    pub fn columns(&self) -> bool {
+        self.bars || self.led
+    }
+
+    pub fn column_width_and_spacing(&self) -> (f32, f32) {
+        if self.led {
+            (
+                self.led_width.min(32) as f32,
+                self.led_spacing.min(16) as f32,
+            )
+        } else {
+            (
+                self.bar_width.min(32) as f32,
+                self.bar_spacing.min(16) as f32,
+            )
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        self.gain = self.gain();
+        self.spectrum_opacity = self.spectrum_opacity();
+        self.max_height_percent = self.max_height_percent();
+        self.peak_thickness = self.peak_thickness();
+        self.sleep_time_ms = self.sleep_time_ms.clamp(1, 100);
+        let fallback = Self::default();
+        self.color_top.normalize(fallback.color_top);
+        self.color_bottom.normalize(fallback.color_bottom);
+        self.color_peaks.normalize(fallback.color_peaks);
+        let legacy_mono = self.legacy_mono_color.take();
+        if self.palette == Palette::Mono {
+            let mut fill = legacy_mono.unwrap_or(VisRgb::new(1.0, 0.72, 0.17));
+            fill.normalize(fallback.color_top);
+            self.palette = Palette::Custom;
+            self.custom_colors = vec![fill];
+            self.color_bottom = fill;
+            self.color_top = fill;
+            self.color_peaks = VisRgb::new(
+                fill.r * 0.65 + 0.35,
+                fill.g * 0.65 + 0.35,
+                fill.b * 0.65 + 0.35,
+            );
+            self.custom_peak_color = true;
+        }
+        self.custom_colors.truncate(5);
+        for color in &mut self.custom_colors {
+            color.normalize(fallback.color_top);
+        }
+        self.bar_width = self.bar_width.min(32);
+        self.led_width = self.led_width.min(32);
+        self.bar_spacing = self.bar_spacing.min(16);
+        self.led_spacing = self.led_spacing.min(16);
+        self.led_height = self.led_height.clamp(1, 12);
+        self.bars &= !self.led;
+    }
+
+    fn config_path() -> std::io::Result<PathBuf> {
+        Ok(std::env::current_exe()?.with_file_name("spectrum3k.toml"))
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        match std::fs::read_to_string(&path) {
-            Ok(contents) => toml::from_str(&contents).unwrap_or_else(|e| {
-                log::warn!("Failed to parse config {}: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => {
-                log::info!("No config file found, using defaults");
+        let Ok(path) = Self::config_path() else {
+            return Self::default();
+        };
+        let data = match std::fs::read_to_string(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::read_to_string(path.with_file_name("vis_taskbar.toml"))
+            }
+            other => other,
+        };
+        match data {
+            Ok(data) => match toml::from_str::<Self>(&data) {
+                Ok(mut settings) => {
+                    settings.normalize();
+                    settings
+                }
+                Err(error) => {
+                    log::warn!("Failed to parse settings: {error}");
+                    Self::default()
+                }
+            },
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                log::warn!("Failed to read settings: {error}");
                 Self::default()
             }
+            Err(_) => Self::default(),
         }
     }
 
     pub fn save(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let path = Self::config_path();
-        let contents = toml::to_string_pretty(self)?;
-        std::fs::write(&path, contents)?;
-        log::info!("Config saved to {}", path.display());
+        let path = Self::config_path()?;
+        let draft = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&draft, toml::to_string_pretty(self)?)?;
+        if let Err(error) = std::fs::rename(&draft, &path) {
+            let _ = std::fs::remove_file(draft);
+            return Err(error.into());
+        }
         Ok(())
     }
 }
@@ -142,103 +231,96 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_settings_are_valid() {
-        let s = Settings::default();
-        assert_eq!(s.sleep_time_ms, 15);
-        assert_eq!(s.step_multiplier, 1);
-        assert!(!s.bars);
-        assert!(s.color_top.r > 0.0);
+    fn legacy_mono_keeps_its_fill_and_peaks_as_custom_colors() {
+        let mut settings: Settings = toml::from_str(
+            "palette = \"mono\"\ngain = 5.5\n[mono_color]\nr = 0.0\ng = 1.0\nb = 0.0",
+        )
+        .unwrap();
+        settings.normalize();
+        assert_eq!(settings.palette, Palette::Custom);
+        assert_eq!(settings.custom_colors, [VisRgb::new(0.0, 1.0, 0.0)]);
+        assert_eq!(settings.color_peaks, VisRgb::new(0.35, 1.0, 0.35));
+        assert_eq!(settings.gain(), 5.5);
+        assert!(!toml::to_string(&settings).unwrap().contains("mono"));
     }
 
     #[test]
-    fn settings_roundtrip_toml() {
-        let s = Settings::default();
-        let toml_str = toml::to_string_pretty(&s).unwrap();
-        let s2: Settings = toml::from_str(&toml_str).unwrap();
-        assert_eq!(s.sleep_time_ms, s2.sleep_time_ms);
-        assert_eq!(s.step_multiplier, s2.step_multiplier);
-        assert_eq!(s.bars, s2.bars);
+    fn fresh_settings_use_the_monochrome_spectrum_preset() {
+        let settings = Settings::default();
+        let white = VisRgb::new(1.0, 1.0, 1.0);
+        assert_eq!(settings.color_top, white);
+        assert_eq!(settings.color_peaks, white);
+        assert_eq!(settings.color_bottom, VisRgb::new(0.0, 0.0, 0.0));
+        assert_eq!(settings.gain(), 10.0);
+        assert_eq!(settings.peak_thickness(), 1.0);
+        assert_eq!(settings.max_height_percent(), 50);
+        assert_eq!(settings.spectrum_opacity(), 0.5);
+        assert!(!settings.bars);
+        assert!(!settings.invert_direction);
+        assert_eq!(settings.spectrum_scale, SpectrumScale::Punch);
+        assert!(!settings.auto_level);
     }
 
     #[test]
-    fn visrgb_colorref_roundtrip() {
-        let c = VisRgb::new(1.0, 0.5, 0.0);
-        let cr = c.to_colorref();
-        let c2 = VisRgb::from_colorref(cr);
-        assert!((c.r - c2.r).abs() < 0.01);
-        assert!((c.g - c2.g).abs() < 0.01);
-        assert!((c.b - c2.b).abs() < 0.01);
+    fn settings_survive_toml_round_trip() {
+        let settings = Settings {
+            led: true,
+            peak_thickness: 3.5,
+            gain: 7.5,
+            spectrum_scale: SpectrumScale::Decibel,
+            auto_level: true,
+            palette: Palette::Custom,
+            custom_colors: vec![VisRgb::new(0.0, 0.8, 0.2), VisRgb::new(1.0, 0.5, 0.0)],
+            custom_peak_color: false,
+            led_width: 12,
+            led_spacing: 4,
+            led_height: 5,
+            show_peaks: false,
+            ..Settings::default()
+        };
+        let restored: Settings =
+            toml::from_str(&toml::to_string_pretty(&settings).unwrap()).unwrap();
+        assert_eq!(settings, restored);
     }
 
     #[test]
-    fn visrgb_black_white() {
-        assert_eq!(VisRgb::new(0.0, 0.0, 0.0).to_colorref(), 0);
-        assert_eq!(VisRgb::new(1.0, 1.0, 1.0).to_colorref(), 0x00FFFFFF);
-    }
-
-    #[test]
-    fn default_new_fields() {
-        let s = Settings::default();
-        assert_eq!(s.window_type, WindowType::Hann);
-        assert_eq!(s.bin_merge, BinMergeMode::Max);
-        assert_eq!(s.freq_cutoff_hz, 18000);
-        assert!((s.gain - 6.0).abs() < 0.01);
-        assert!((s.opacity - 0.5).abs() < 0.01);
-        assert!(!s.log_spread);
-        assert!(!s.invert_direction);
-    }
-
-    #[test]
-    fn settings_roundtrip_all_fields() {
-        let mut s = Settings::default();
-        s.window_type = WindowType::BlackmanHarris;
-        s.bin_merge = BinMergeMode::Average;
-        s.freq_cutoff_hz = 16000;
-        s.gain = 8.5;
-        s.opacity = 0.75;
-        s.log_spread = true;
-        s.invert_direction = true;
-        s.bars = true;
-
-        let toml_str = toml::to_string_pretty(&s).unwrap();
-        let s2: Settings = toml::from_str(&toml_str).unwrap();
-
-        assert_eq!(s.window_type, s2.window_type);
-        assert_eq!(s.bin_merge, s2.bin_merge);
-        assert_eq!(s.freq_cutoff_hz, s2.freq_cutoff_hz);
-        assert!((s.gain - s2.gain).abs() < 0.01);
-        assert!((s.opacity - s2.opacity).abs() < 0.01);
-        assert_eq!(s.log_spread, s2.log_spread);
-        assert_eq!(s.invert_direction, s2.invert_direction);
-        assert_eq!(s.bars, s2.bars);
-    }
-
-    #[test]
-    fn settings_backwards_compat() {
-        // Old config without new fields should still load with defaults
-        let old_toml = r#"
+    fn old_preferences_load_with_retired_options_ignored() {
+        let settings: Settings = toml::from_str(
+            r#"
             step_multiplier = 2
-            sleep_time_ms = 20
+            freq_cutoff_hz = 18000
+            motion = "Classic"
+            mask_icons = true
+            window_type = "BlackmanHarris"
+            bin_merge = "Average"
+            log_spread = true
+            gain = 5.5
             bars = true
             [color_top]
-            r = 0.0
-            g = 1.0
-            b = 0.0
-            [color_bottom]
-            r = 0.0
-            g = 0.0
-            b = 1.0
-            [color_peaks]
-            r = 1.0
-            g = 1.0
-            b = 1.0
-        "#;
-        let s: Settings = toml::from_str(old_toml).unwrap();
-        assert_eq!(s.step_multiplier, 2);
-        assert!(s.bars);
-        // New fields should get defaults
-        assert_eq!(s.window_type, WindowType::Hann);
-        assert!((s.gain - 6.0).abs() < 0.01);
-        assert!(!s.invert_direction);
+            r = 0.2
+            g = 0.4
+            b = 0.6
+        "#,
+        )
+        .unwrap();
+        assert_eq!(settings.color_top, VisRgb::new(0.2, 0.4, 0.6));
+        assert!(settings.bars);
+        assert_eq!(settings.palette, Palette::Custom);
+        assert!(settings.custom_colors.is_empty());
+        assert!(settings.show_peaks);
+        assert_eq!(settings.gain, 5.5);
+        assert_eq!(settings.spectrum_scale, SpectrumScale::Punch);
+        assert!(!settings.auto_level);
+        let saved = toml::to_string(&settings).unwrap();
+        for key in [
+            "freq_cutoff_hz",
+            "mask_icons",
+            "motion",
+            "window_type",
+            "bin_merge",
+            "log_spread",
+        ] {
+            assert!(!saved.contains(key));
+        }
     }
 }

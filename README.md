@@ -1,101 +1,35 @@
-# vis_taskbar
+# Spectrum3K
 
-A real-time audio spectrum visualizer that renders directly on the Windows taskbar. Captures system audio via WASAPI loopback and draws mirrored frequency bars with gradient coloring and peak indicators using OpenGL.
+Windows taskbar audio spectrum visualizer written in Rust using WASAPI and Direct2D.
 
-![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg?logo=rust)
+Made by [@zaku-jd](https://github.com/zaku-jd). Original idea and base code by Vadim Kuras. [vis_taskbar](https://github.com/vakuras/vis_taskbar)
 
-## Features
+## Run
 
-- **Taskbar spectrum visualization** — renders audio bars directly behind/inside the Windows taskbar
-- **WASAPI loopback capture** — visualizes any audio playing on the system, no plugins needed
-- **Mirrored stereo display** — left channel spreads left from center, right channel spreads right
-- **Configurable colors** — gradient top/bottom colors and peak line color
-- **Bar and line modes** — discrete bars or smooth filled spectrum
-- **Falloff animation** — smooth bar decay (-7/frame) with slower peak markers (-2/frame)
-- **Dark-themed settings UI** — Eventide Midnight dark theme with live spectrum preview
-- **System tray integration** — runs in the background with tray icon and context menu
-- **TOML configuration** — human-readable config file, auto-saved next to the executable
+Run `spectrum3k.exe` on Windows 11, then double-click its tray icon to open settings. The tray menu also starts or stops capture. Run `spectrum3k.exe --settings` to open settings on launch.
 
-## Screenshot
+The overlay leaves mouse input with Explorer. It draws across the primary taskbar and hides when a fullscreen window covers that monitor. Tall bars can overlap taskbar icons visually. Use opacity and maximum height to control coverage.
 
-The visualizer draws a mirrored spectrum on the taskbar, with configurable gradient colors and peak indicators. The settings dialog provides a live preview of the current audio.
+The settings window uses the Microsoft Edge WebView2 Runtime, which ships with Windows 11. The Compact window uses a live audio preview when signal is available and an example spectrum in silence. The preview shows the center of the spectrum at taskbar scale. Its grayscale background uses Windows Shell icons. To preview your own layout, put a cropped `taskbar-preview.png` (up to 2 MB) beside the executable. Larger images are clipped at native size. Use **Reset visuals** to restore the appearance defaults while keeping your refresh interval and Auto level preference.
 
-## Building
+Settings are stored beside the executable in `spectrum3k.toml`. When creating settings for the first time, it also reads a `vis_taskbar.toml` in the same folder and carries across the style, gain, colors, opacity, height, direction, refresh interval, and peak thickness.
 
-Requires Rust 1.75+ and Windows 10/11.
+## Audio and display
 
-```bash
-cargo build --release
+- WASAPI loopback reads shared-mode output in stereo, with mono duplicated to both channels.
+- A 2,048-sample Hann-windowed FFT updates about every 10 ms. Overlapping windows improve low-frequency resolution while continuing to pick up short attacks.
+- Each displayed band keeps its strongest measured bin, and the strongest measurement between screen updates reaches the renderer. The display spans approximately 20 Hz to 20 kHz, bounded by the device's sample rate, with equal gain across frequencies.
+- The Punch level scale uses the original height curve. The experimental Decibel scale maps levels from −54 dB to +12 dB after applying Gain, so quieter bands occupy more of the display. Flat bars have caps that hold for 350 ms before falling. Smooth mode displays a continuous stereo contour.
+- Auto level gradually compensates for changes in the captured mix's level. It applies the same adjustment to all bands and both channels, works with either scale, and leaves playback volume alone. It can compensate for changes that reach the captured mix within about ±24 dB. A signal absent from the capture cannot be visualized.
+- Meter colors apply to the full height of each column in Smooth, Bars, and LED. Retro uses green, yellow, and red thresholds, and its LED caps match the held peak's level. Gradient blends between those colors as the display level changes.
+
+## Build
+
+On Windows with Rust 1.88+ and the Windows SDK installed:
+
+```powershell
+cargo test --locked
+cargo build --release --locked
 ```
 
-The binary is output to `target/release/vis_taskbar.exe`.
-
-## Usage
-
-1. Run `vis_taskbar.exe`
-2. A tray icon appears — right-click for menu (Settings, Start/Stop, Exit)
-3. Double-click the tray icon to open the settings dialog
-4. Play any audio — the spectrum appears on your taskbar
-
-### Settings
-
-| Setting | Description | Default |
-|---------|-------------|---------|
-| Bar Mode | Discrete bars vs. smooth filled spectrum | Off |
-| Refresh interval | Render loop delay in milliseconds | 15ms |
-| Bar width multiplier | Scale factor for bar width | 1 |
-| Top gradient | Color at the top of bars | Yellow |
-| Bottom gradient | Color at the bottom of bars | Red |
-| Peak line | Color of the peak indicator line | White |
-
-### Transparent Taskbar
-
-For the best visual experience, install [TranslucentTB](https://github.com/TranslucentTB/TranslucentTB) to make your taskbar transparent. Set it to **Clear** mode so the spectrum bars render over your desktop wallpaper instead of an opaque taskbar background.
-
-TranslucentTB is available from the [Microsoft Store](https://apps.microsoft.com/detail/9pf4kz2vn4w9) or [GitHub](https://github.com/TranslucentTB/TranslucentTB/releases).
-
-## Architecture
-
-```
-src/
-  main.rs        — entry point, thread orchestration
-  audio.rs       — WASAPI loopback capture + stuttering fix
-  spectrum.rs    — FFT via rustfft with Hamming window (256 → 128 bins)
-  renderer.rs    — OpenGL spectrum rendering on taskbar overlay
-  taskbar.rs     — Shell_TrayWnd discovery and rect tracking
-  config.rs      — Settings struct with serde + TOML persistence
-  tray.rs        — System tray icon and context menu
-  ui.rs          — Dark-themed Win32 settings dialog with live preview
-```
-
-### Dependencies
-
-- [windows](https://crates.io/crates/windows) — Win32 API bindings (WASAPI, OpenGL, DWM, Shell)
-- [rustfft](https://crates.io/crates/rustfft) — Fast Fourier Transform
-- [serde](https://crates.io/crates/serde) + [toml](https://crates.io/crates/toml) — Configuration serialization
-- [crossbeam-channel](https://crates.io/crates/crossbeam-channel) — Lock-free audio→renderer communication
-- [log](https://crates.io/crates/log) + [env_logger](https://crates.io/crates/env_logger) — Logging
-
-## History
-
-**vis_taskbar** started in 2010 as a personal project to bring audio visualization to the Windows 7 taskbar — inspired by the Aero glass transparency that made overlay rendering possible. The original C++ implementation supported three host modes:
-
-- **Winamp plugin** (`vis_taskbar`) — received spectrum data from Winamp's visualization API
-- **foobar2000 component** (`foo_vis_taskbar`) — pulled spectrum from foobar2000's visualization stream
-- **Standalone application** (`win7_vis_taskbar`) — captured system audio via WASAPI loopback
-
-All three shared a common OpenGL rendering engine (`vis_taskbar_common`) and FFT processing layer (`fft_spectrum`, using KISS FFT).
-
-The code was uploaded to GitHub in **August 2017**.
-
-In **March 2026**, the project was rewritten from scratch in Rust:
-- Removed the Winamp and foobar2000 plugins (both players are effectively legacy)
-- Replaced KISS FFT with `rustfft`
-- Replaced raw binary config with TOML via `serde`
-- Added a modern dark-themed settings UI with live spectrum preview
-- Fixed all original C++ bugs (thread safety, GDI leaks, unsafe thread termination, buffer overflows)
-
-## License
-
-MIT License — Copyright (c) 2010-2026 Vadim Kuras
+The executable is `target/release/spectrum3k.exe`. Google Sans is bundled under the [SIL Open Font License](assets/GoogleSans-OFL.txt).

@@ -1,771 +1,614 @@
-use crate::config::Settings;
-use crate::tray::{self, show_color_dialog};
-
+use crate::{config::Settings, preview_icons, renderer::SharedFalloff, tray};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use serde_json::json;
+use std::cell::Cell;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
-use windows::core::*;
+use windows::Win32::Graphics::{Dwm::*, Gdi::*};
+use windows::Win32::System::{
+    Com::*, LibraryLoader::GetModuleHandleW, WinRT::EventRegistrationToken,
+};
+use windows::Win32::UI::{HiDpi::*, Shell::ShellExecuteW, WindowsAndMessaging::*};
+use windows::core::{Error, Interface, PCWSTR, PWSTR, w};
 
-use std::sync::{Arc, Mutex};
+const CLASS: PCWSTR = w!("SPECTRUM3K_SETTINGS");
+const STYLE: WINDOW_STYLE =
+    WINDOW_STYLE((WS_OVERLAPPEDWINDOW.0 & !WS_MAXIMIZEBOX.0) | WS_CLIPCHILDREN.0);
+const EX_STYLE: WINDOW_EX_STYLE = WS_EX_DLGMODALFRAME;
+const OPEN_SETTINGS: u32 = WM_APP + 20;
+const PREVIEW_READY: u32 = WM_APP + 21;
+const SETTINGS_DIRTY: u32 = WM_APP + 22;
+const SAVE_SETTINGS: u32 = WM_APP + 23;
+const RESTART_CAPTURE: u32 = WM_APP + 24;
+const PREVIEW_TIMER: usize = 1;
+const SAVE_TIMER: usize = 2;
+const BACKGROUND: COLORREF = COLORREF(0x171717);
+const REPO_URL: &str = "https://github.com/zaku-jd/spectrum3k";
 
-// Control IDs
-const IDC_BARS: u32 = 1002;
-const IDC_INVERT: u32 = 1003;
-const IDC_SLEEP_LABEL: u32 = 1004;
-const IDC_SLEEP_EDIT: u32 = 1005;
-const IDC_STEP_LABEL: u32 = 1006;
-const IDC_STEP_EDIT: u32 = 1007;
-const IDC_TOP_COLOR_BTN: u32 = 1010;
-const IDC_BOTTOM_COLOR_BTN: u32 = 1011;
-const IDC_PEAK_COLOR_BTN: u32 = 1012;
-const IDC_TOP_COLOR_SWATCH: u32 = 1020;
-const IDC_BOTTOM_COLOR_SWATCH: u32 = 1021;
-const IDC_PEAK_COLOR_SWATCH: u32 = 1022;
-const IDC_RESTART: u32 = 1033;
-// Section labels
-const IDC_SECTION_DISPLAY: u32 = 1040;
-const IDC_SECTION_TIMING: u32 = 1041;
-const IDC_SECTION_COLORS: u32 = 1042;
-const IDC_TOP_COLOR_LABEL: u32 = 1043;
-const IDC_BOTTOM_COLOR_LABEL: u32 = 1044;
-const IDC_PEAK_COLOR_LABEL: u32 = 1045;
-const IDC_PREVIEW: u32 = 1050;
-// Advanced section
-const IDC_SECTION_ADVANCED: u32 = 1060;
-const IDC_WINDOW_HANN: u32 = 1061;
-const IDC_WINDOW_HAMMING: u32 = 1062;
-const IDC_WINDOW_BH: u32 = 1063;
-const IDC_GAIN_VAL: u32 = 1075;
-const IDC_MERGE_MAX: u32 = 1066;
-const IDC_MERGE_AVG: u32 = 1067;
-const IDC_LOG_SPREAD: u32 = 1068;
-const IDC_GAIN_LABEL: u32 = 1069;
-const IDC_GAIN_EDIT: u32 = 1070;
-const IDC_WINDOW_LABEL: u32 = 1071;
-const IDC_MERGE_LABEL: u32 = 1072;
-const IDC_OPACITY_LABEL: u32 = 1073;
-const IDC_OPACITY_SLIDER: u32 = 1074;
-const IDC_OPACITY_VAL: u32 = 1076;
-
-const PREVIEW_TIMER_ID: usize = 100;
-const PREVIEW_HEIGHT: i32 = 60;
-
-const PREFS_CLASS: PCWSTR = w!("VIS_PREFS_CLASS");
-
-// Eventide "Midnight" theme colors (COLORREF = 0x00BBGGRR)
-const BG_COLOR: u32 = 0x0028201E;       // #1e2028 base background
-const SURFACE_COLOR: u32 = 0x00362A28;  // #282a36 surface/card
-const OVERLAY_COLOR: u32 = 0x00211816;  // #161821 input/overlay
-const TEXT_COLOR: u32 = 0x00EDEAE8;     // #e8eaed primary text
-const _TEXT_DIM: u32 = 0x00A6A09A;      // #9aa0a6 secondary text (reserved)
-const ACCENT_COLOR: u32 = 0x00F8B48A;   // #8ab4f8 blue accent
-const ACCENT_HOVER: u32 = 0x00FACBAE;   // #aecbfa accent hover
-const BORDER_COLOR: u32 = 0x004A3B38;   // #383b4a border
-
-static mut BG_BRUSH: HBRUSH = HBRUSH(std::ptr::null_mut());
-static mut SURFACE_BRUSH: HBRUSH = HBRUSH(std::ptr::null_mut());
-static mut OVERLAY_BRUSH: HBRUSH = HBRUSH(std::ptr::null_mut());
-static mut UI_FONT: HFONT = HFONT(std::ptr::null_mut());
-static mut SECTION_FONT: HFONT = HFONT(std::ptr::null_mut());
-
-struct UiState {
+struct Ui {
     settings: Arc<Mutex<Settings>>,
-    local: Settings,
+    running: Arc<AtomicBool>,
+    shared: Arc<Mutex<SharedFalloff>>,
+    start: Box<dyn Fn()>,
+    stop: Box<dyn Fn()>,
     tray: Option<tray::TrayIcon>,
-    is_running: Arc<std::sync::atomic::AtomicBool>,
-    start_fn: Box<dyn Fn()>,
-    stop_fn: Box<dyn Fn()>,
-    shared_falloff: Arc<Mutex<crate::renderer::SharedFalloff>>,
-    preview_renderer: Option<crate::renderer::Renderer>,
+    taskbar_created: u32,
+    view: Option<View>,
+    initializing: bool,
+    pending_save: bool,
+    last_frame: Option<(Vec<i16>, Vec<i16>)>,
+    last_taskbar_size: Option<(i32, i32)>,
+    brush: HBRUSH,
 }
 
-/// Create and run the preferences window + message loop.
+struct View {
+    controller: ICoreWebView2Controller,
+    web: ICoreWebView2,
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.controller.Close();
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Message {
+    Ready,
+    Update { settings: Settings },
+    Flush,
+    Restart,
+    OpenRepo,
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+unsafe fn send_json(web: &ICoreWebView2, message: serde_json::Value) {
+    let text = wide(&message.to_string());
+    if let Err(error) = unsafe { web.PostWebMessageAsJson(PCWSTR(text.as_ptr())) } {
+        log::debug!("Settings message could not be sent: {error}");
+    }
+}
+
+fn document() -> String {
+    let css = include_str!("settings.css").replace(
+        "FONT_DATA",
+        &STANDARD.encode(include_bytes!("../assets/GoogleSans.woff2")),
+    );
+    include_str!("settings.html")
+        .replace("/*APP_STYLE*/", &css)
+        .replace(
+            "/*APP_DEFAULTS*/",
+            &serde_json::to_string(&Settings::default()).unwrap(),
+        )
+        .replace("APP_REPO_URL", REPO_URL)
+        .replace("/*APP_SCRIPT*/", include_str!("settings.js"))
+}
+
+unsafe fn create_view(
+    hwnd: HWND,
+    settings: Arc<Mutex<Settings>>,
+) -> std::result::Result<View, Box<dyn std::error::Error>> {
+    let directory = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Spectrum3K")
+        .join("WebView");
+    let folder: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
+    let (environment_tx, environment_rx) = mpsc::channel();
+    CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| {
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                PCWSTR(folder.as_ptr()),
+                None,
+                &handler,
+            )
+            .map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |status, environment| {
+            status?;
+            let _ = environment_tx.send(environment);
+            Ok(())
+        }),
+    )
+    .map_err(|error| format!("Failed to initialize WebView2: {error:?}"))?;
+    let environment = environment_rx
+        .recv()?
+        .ok_or_else(|| Error::from(E_POINTER))?;
+    let (controller_tx, controller_rx) = mpsc::channel();
+    CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| {
+            environment
+                .CreateCoreWebView2Controller(hwnd, &handler)
+                .map_err(webview2_com::Error::WindowsError)
+        }),
+        Box::new(move |status, controller| {
+            status?;
+            let _ = controller_tx.send(controller);
+            Ok(())
+        }),
+    )
+    .map_err(|error| format!("Failed to create a WebView2 controller: {error:?}"))?;
+    let controller = controller_rx
+        .recv()?
+        .ok_or_else(|| Error::from(E_POINTER))?;
+    let web = controller.CoreWebView2()?;
+    let view = View { controller, web };
+    if let Ok(controller2) = view.controller.cast::<ICoreWebView2Controller2>() {
+        controller2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+            A: 255,
+            R: 23,
+            G: 23,
+            B: 23,
+        })?;
+    }
+    let options = view.web.Settings()?;
+    options.SetAreDevToolsEnabled(false)?;
+    options.SetAreDefaultContextMenusEnabled(false)?;
+    options.SetIsZoomControlEnabled(false)?;
+    if let Ok(options3) = options.cast::<ICoreWebView2Settings3>() {
+        options3.SetAreBrowserAcceleratorKeysEnabled(false)?;
+    }
+    let mut token = EventRegistrationToken::default();
+    let loading_document = Cell::new(true);
+    view.web.add_NavigationStarting(
+        &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = CoTaskMemPWSTR::from(uri).to_string();
+                let allowed = loading_document.replace(false)
+                    && (uri == "about:blank" || uri.starts_with("data:text/html"));
+                log::debug!(
+                    "Settings navigation scheme {} (allowed: {allowed})",
+                    uri.split(':').next().unwrap_or("")
+                );
+                args.SetCancel(!allowed)?;
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
+    view.web.add_NavigationCompleted(
+        &NavigationCompletedEventHandler::create(Box::new(|_, args| {
+            if let Some(args) = args {
+                let mut success = BOOL::default();
+                args.IsSuccess(&mut success)?;
+                if !success.as_bool() {
+                    let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                    args.WebErrorStatus(&mut status)?;
+                    log::debug!(
+                        "Settings navigation failed with WebView2 status {}",
+                        status.0
+                    );
+                }
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
+    view.web.add_NewWindowRequested(
+        &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+            if let Some(args) = args {
+                args.SetHandled(true)?;
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
+    view.web.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+        let (Some(sender), Some(args)) = (sender, args) else { return Ok(()) };
+        let mut source = PWSTR::null();
+        args.Source(&mut source)?;
+        if CoTaskMemPWSTR::from(source).to_string() != "about:blank" { return Ok(()) }
+        let mut text = PWSTR::null();
+        args.WebMessageAsJson(&mut text)?;
+        let raw = CoTaskMemPWSTR::from(text).to_string();
+        if raw.len() > 4096 { return Ok(()) }
+        match serde_json::from_str::<Message>(&raw) {
+            Ok(Message::Ready) => {
+                let config = settings.lock().unwrap().clone();
+                send_json(&sender, json!({
+                    "type": "init", "settings": config,
+                    "icons": preview_icons::icons(), "taskbar_image": preview_icons::user_image(),
+                }));
+                let _ = PostMessageW(hwnd, PREVIEW_READY, WPARAM(0), LPARAM(0));
+            }
+            Ok(Message::Update { settings: mut updated }) => {
+                updated.normalize();
+                let mut current = settings.lock().unwrap();
+                if *current != updated {
+                    *current = updated;
+                    let _ = PostMessageW(hwnd, SETTINGS_DIRTY, WPARAM(0), LPARAM(0));
+                }
+            }
+            Ok(Message::Flush) => { let _ = PostMessageW(hwnd, SAVE_SETTINGS, WPARAM(0), LPARAM(0)); }
+            Ok(Message::Restart) => { let _ = PostMessageW(hwnd, RESTART_CAPTURE, WPARAM(0), LPARAM(0)); }
+            Ok(Message::OpenRepo) => {
+                let url = wide(REPO_URL);
+                let result = ShellExecuteW(hwnd, w!("open"), PCWSTR(url.as_ptr()), None, None, SW_SHOWNORMAL);
+                if result.0 as isize <= 32 {
+                    send_json(&sender, json!({ "type": "error", "message": "Couldn't open GitHub in the default browser." }));
+                }
+            }
+            Err(error) => log::debug!("Unknown settings message: {error}"),
+        }
+        Ok(())
+    })), &mut token)?;
+    resize_view(hwnd, &view);
+    view.controller.SetIsVisible(IsWindowVisible(hwnd))?;
+    view.web
+        .NavigateToString(PCWSTR(wide(&document()).as_ptr()))?;
+    Ok(view)
+}
+
+unsafe fn resize_view(hwnd: HWND, view: &View) {
+    let mut rect = RECT::default();
+    if GetClientRect(hwnd, &mut rect).is_ok() {
+        let _ = view.controller.SetBounds(rect);
+    }
+}
+
+impl Ui {
+    unsafe fn preview(&mut self) {
+        let Some(view) = &self.view else { return };
+        let shared = self.shared.lock().unwrap();
+        let live = shared.peaks.iter().chain(&shared.falloff).any(|&v| v != 0);
+        let same = match (&self.last_frame, live) {
+            (Some((values, peaks)), true) => *values == shared.falloff && *peaks == shared.peaks,
+            (None, false) => true,
+            _ => false,
+        };
+        let taskbar_size = shared.taskbar_size;
+        if same && self.last_taskbar_size == taskbar_size {
+            return;
+        }
+        self.last_taskbar_size = taskbar_size;
+        if live {
+            let (values, peaks) = self
+                .last_frame
+                .get_or_insert_with(|| (Vec::new(), Vec::new()));
+            values.clone_from(&shared.falloff);
+            peaks.clone_from(&shared.peaks);
+        } else {
+            self.last_frame = None;
+        }
+        drop(shared);
+        match &self.last_frame {
+            Some((values, peaks)) => send_json(
+                &view.web,
+                json!({
+                    "type": "spectrum", "values": values, "peaks": peaks, "taskbar_size": taskbar_size,
+                }),
+            ),
+            None => send_json(
+                &view.web,
+                json!({ "type": "spectrum", "taskbar_size": taskbar_size }),
+            ),
+        }
+    }
+
+    fn save(&mut self) {
+        if !self.pending_save {
+            return;
+        }
+        let settings = self.settings.lock().unwrap().clone();
+        match settings.save() {
+            Ok(()) => self.pending_save = false,
+            Err(error) => {
+                log::warn!("Failed to save settings: {error}");
+                if let Some(view) = &self.view {
+                    unsafe {
+                        send_json(
+                            &view.web,
+                            json!({ "type": "error", "message": format!("Couldn't save settings: {error}") }),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn run_ui(
     settings: Arc<Mutex<Settings>>,
-    is_running: Arc<std::sync::atomic::AtomicBool>,
-    start_fn: Box<dyn Fn()>,
-    stop_fn: Box<dyn Fn()>,
-    shared_falloff: Arc<Mutex<crate::renderer::SharedFalloff>>,
+    running: Arc<AtomicBool>,
+    start: Box<dyn Fn()>,
+    stop: Box<dyn Fn()>,
+    shared: Arc<Mutex<SharedFalloff>>,
 ) {
+    crate::taskbar::use_physical_coordinates();
     unsafe {
-        let hinstance: HINSTANCE = std::mem::transmute(GetModuleHandleW(None).unwrap());
-
-        // Create dark background brush and fonts
-        BG_BRUSH = CreateSolidBrush(COLORREF(BG_COLOR));
-        SURFACE_BRUSH = CreateSolidBrush(COLORREF(SURFACE_COLOR));
-        OVERLAY_BRUSH = CreateSolidBrush(COLORREF(OVERLAY_COLOR));
-
-        let font_name: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
-        let mut lf: LOGFONTW = std::mem::zeroed();
-        lf.lfHeight = -14;
-        lf.lfWeight = 400; // FW_NORMAL
-        lf.lfQuality = CLEARTYPE_QUALITY;
-        lf.lfFaceName[..font_name.len()].copy_from_slice(&font_name);
-        UI_FONT = CreateFontIndirectW(&lf);
-
-        lf.lfHeight = -13;
-        lf.lfWeight = 600; // FW_SEMIBOLD
-        SECTION_FONT = CreateFontIndirectW(&lf);
-
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: WNDCLASS_STYLES(0),
-            lpfnWndProc: Some(prefs_wnd_proc),
-            hInstance: hinstance,
-            hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
-            hbrBackground: BG_BRUSH,
-            lpszClassName: PREFS_CLASS,
-            hIcon: LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default(),
-            hIconSm: LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default(),
-            ..std::mem::zeroed()
-        };
-
-        RegisterClassExW(&wc);
-
-        let local = settings.lock().unwrap().clone();
-        let state = Box::new(UiState {
-            settings,
-            local,
-            tray: None,
-            is_running,
-            start_fn,
-            stop_fn,
-            shared_falloff,
-            preview_renderer: None,
+        if let Err(error) = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() {
+            log::error!("Settings COM initialization failed: {error}");
+            return;
+        }
+        let instance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+        let icon = LoadIconW(instance, PCWSTR(1 as *const u16)).unwrap_or_default();
+        let brush = CreateSolidBrush(BACKGROUND);
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: instance,
+            hIcon: icon,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: brush,
+            lpszClassName: CLASS,
+            ..Default::default()
         });
-        let state_ptr = Box::into_raw(state);
-
-        let win_w = 480;
-        let win_h = 600;
-
+        let dpi = GetDpiForSystem().max(96);
+        let mut bounds = RECT {
+            right: 480 * dpi as i32 / 96,
+            bottom: 660 * dpi as i32 / 96,
+            ..Default::default()
+        };
+        let _ = AdjustWindowRectExForDpi(&mut bounds, STYLE, false, EX_STYLE, dpi);
+        let (mut width, mut height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut monitor_info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (left, top) = if GetMonitorInfoW(monitor, &mut monitor_info).as_bool() {
+            let work = monitor_info.rcWork;
+            let (work_width, work_height) = (work.right - work.left, work.bottom - work.top);
+            width = width.min(work_width);
+            height = height.min(work_height);
+            (
+                work.left + (work_width - width) / 2,
+                work.top + (work_height - height) / 2,
+            )
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT)
+        };
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PREFS_CLASS,
-            w!("vis_taskbar v0.8.0 - Settings"),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            win_w,
-            win_h,
-            HWND::default(),
-            HMENU::default(),
-            hinstance,
-            Some(state_ptr as *const _),
-        )
-        .unwrap();
-
-        // Enable dark title bar (Windows 10 20H1+ / Windows 11)
-        enable_dark_mode(hwnd);
-
-        // Create tray icon
-        if let Ok(tray) = tray::TrayIcon::new(hwnd) {
-            (*state_ptr).tray = Some(tray);
-        }
-
-        create_controls(hwnd, hinstance, &(*state_ptr).local);
-
-        // Start a timer for preview updates (match taskbar refresh)
-        SetTimer(hwnd, PREVIEW_TIMER_ID, 15, None);
-
-        // Start hidden
-        ShowWindow(hwnd, SW_HIDE);
-
-        // Message loop
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        // Cleanup
-        let _ = Box::from_raw(state_ptr);
-        DeleteObject(BG_BRUSH);
-        DeleteObject(SURFACE_BRUSH);
-        DeleteObject(OVERLAY_BRUSH);
-        DeleteObject(UI_FONT);
-        DeleteObject(SECTION_FONT);
-    }
-}
-
-unsafe fn create_controls(hwnd: HWND, hinstance: HINSTANCE, settings: &Settings) {
-    let pad = 20i32;       // outer padding
-    let inner_pad = 15i32; // padding inside sections
-    let client_w = 420i32; // usable width inside padding
-
-    let create = |class: PCWSTR, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: u32| -> HWND {
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let child = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            class,
-            PCWSTR(wide.as_ptr()),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | style),
-            x, y, w, h,
-            hwnd,
-            HMENU(id as *mut _),
-            hinstance,
+            EX_STYLE,
+            CLASS,
+            w!("Spectrum3K"),
+            STYLE,
+            left,
+            top,
+            width,
+            height,
             None,
-        ).unwrap();
-        SendMessageW(child, WM_SETFONT, WPARAM(UI_FONT.0 as usize), LPARAM(1));
-        child
-    };
-
-    let create_section = |text: &str, x: i32, y: i32, w: i32, id: u32| {
-        let ctrl = create(w!("STATIC"), text, 0, x, y, w, 18, id);
-        SendMessageW(ctrl, WM_SETFONT, WPARAM(SECTION_FONT.0 as usize), LPARAM(1));
-    };
-
-    // Owner-draw push button
-    let create_btn = |text: &str, x: i32, y: i32, w: i32, h: i32, id: u32| {
-        create(w!("BUTTON"), text, BS_OWNERDRAW as u32, x, y, w, h, id);
-    };
-
-    let mut y = pad;
-    let right_edge = pad + client_w;  // right side of usable area
-    let edit_w = 70;
-    let btn_change_w = 85;
-
-    // ── Display section ──
-    create_section("DISPLAY", pad, y, client_w, IDC_SECTION_DISPLAY);
-    y += 26;
-
-    create(w!("BUTTON"), "Bar Mode", BS_AUTOCHECKBOX as u32, pad + inner_pad, y, 120, 22, IDC_BARS);
-    create(w!("BUTTON"), "Invert direction", BS_AUTOCHECKBOX as u32, pad + inner_pad + 140, y, 140, 22, IDC_INVERT);
-    y += 32;
-
-    if settings.bars {
-        SendDlgItemMessageW(hwnd, IDC_BARS as i32, BM_SETCHECK, WPARAM(1), LPARAM(0));
-    }
-    if settings.invert_direction {
-        SendDlgItemMessageW(hwnd, IDC_INVERT as i32, BM_SETCHECK, WPARAM(1), LPARAM(0));
-    }
-
-    // ── Timing section ──
-    create_section("TIMING", pad, y, client_w, IDC_SECTION_TIMING);
-    y += 26;
-
-    create(w!("STATIC"), "Refresh interval (ms)", 0, pad + inner_pad, y + 2, 180, 20, IDC_SLEEP_LABEL);
-    create(w!("EDIT"), &settings.sleep_time_ms.to_string(), WS_BORDER.0 | ES_NUMBER as u32, right_edge - edit_w, y, edit_w, 24, IDC_SLEEP_EDIT);
-    y += 32;
-
-    create(w!("STATIC"), "Bar width multiplier", 0, pad + inner_pad, y + 2, 180, 20, IDC_STEP_LABEL);
-    create(w!("EDIT"), &settings.step_multiplier.to_string(), WS_BORDER.0 | ES_NUMBER as u32, right_edge - edit_w, y, edit_w, 24, IDC_STEP_EDIT);
-    y += 38;
-
-    // ── Colors section ──
-    create_section("COLORS", pad, y, client_w, IDC_SECTION_COLORS);
-    y += 26;
-
-    // Top color row
-    create(w!("STATIC"), "", 0, pad + inner_pad, y + 2, 24, 20, IDC_TOP_COLOR_SWATCH);
-    create(w!("STATIC"), "Top gradient", 0, pad + inner_pad + 32, y + 2, 120, 20, IDC_TOP_COLOR_LABEL);
-    create_btn("Change...", right_edge - btn_change_w, y, btn_change_w, 24, IDC_TOP_COLOR_BTN);
-    y += 30;
-
-    // Bottom color row
-    create(w!("STATIC"), "", 0, pad + inner_pad, y + 2, 24, 20, IDC_BOTTOM_COLOR_SWATCH);
-    create(w!("STATIC"), "Bottom gradient", 0, pad + inner_pad + 32, y + 2, 120, 20, IDC_BOTTOM_COLOR_LABEL);
-    create_btn("Change...", right_edge - btn_change_w, y, btn_change_w, 24, IDC_BOTTOM_COLOR_BTN);
-    y += 30;
-
-    // Peak color row
-    create(w!("STATIC"), "", 0, pad + inner_pad, y + 2, 24, 20, IDC_PEAK_COLOR_SWATCH);
-    create(w!("STATIC"), "Peak line", 0, pad + inner_pad + 32, y + 2, 120, 20, IDC_PEAK_COLOR_LABEL);
-    create_btn("Change...", right_edge - btn_change_w, y, btn_change_w, 24, IDC_PEAK_COLOR_BTN);
-    y += 38;
-
-    // ── Advanced section ──
-    create_section("SPECTRUM", pad, y, client_w, IDC_SECTION_ADVANCED);
-    y += 26;
-
-    // Window type: radio group
-    create(w!("STATIC"), "Window", 0, pad + inner_pad, y + 2, 55, 20, IDC_WINDOW_LABEL);
-    let radio_first = 0x0009u32 | WS_GROUP.0; // BS_AUTORADIOBUTTON | WS_GROUP
-    let radio = 0x0009u32;
-    create(w!("BUTTON"), "Hann", radio_first, pad + inner_pad + 60, y, 65, 20, IDC_WINDOW_HANN);
-    create(w!("BUTTON"), "Hamming", radio, pad + inner_pad + 130, y, 80, 20, IDC_WINDOW_HAMMING);
-    create(w!("BUTTON"), "Blackman", radio, pad + inner_pad + 215, y, 85, 20, IDC_WINDOW_BH);
-    y += 26;
-
-    // Bin merge: radio group
-    create(w!("STATIC"), "Merge", 0, pad + inner_pad, y + 2, 55, 20, IDC_MERGE_LABEL);
-    let radio_first2 = 0x0009u32 | WS_GROUP.0;
-    create(w!("BUTTON"), "Max", radio_first2, pad + inner_pad + 60, y, 65, 20, IDC_MERGE_MAX);
-    create(w!("BUTTON"), "Average", radio, pad + inner_pad + 130, y, 80, 20, IDC_MERGE_AVG);
-    y += 26;
-
-    // Gain slider + Log spread row
-    create(w!("STATIC"), "Gain", 0, pad + inner_pad, y + 2, 35, 20, IDC_GAIN_LABEL);
-    let gain_slider = create(w!("msctls_trackbar32"), "", 0, pad + inner_pad + 40, y, 180, 22, IDC_GAIN_EDIT);
-    SendMessageW(gain_slider, 0x0406, WPARAM(1), LPARAM(2));  // TBM_SETRANGEMIN = 2
-    SendMessageW(gain_slider, 0x0408, WPARAM(1), LPARAM(10)); // TBM_SETRANGEMAX = 10
-    SendMessageW(gain_slider, 0x0405, WPARAM(1), LPARAM(settings.gain as isize)); // TBM_SETPOS
-    create(w!("STATIC"), &format!("{}", settings.gain as u32), 0, pad + inner_pad + 225, y + 2, 25, 20, IDC_GAIN_VAL);
-    create(w!("BUTTON"), "Log spread", BS_AUTOCHECKBOX as u32, pad + inner_pad + 260, y, 100, 20, IDC_LOG_SPREAD);
-    y += 28;
-
-    // Opacity slider row
-    create(w!("STATIC"), "Opacity", 0, pad + inner_pad, y + 2, 55, 20, IDC_OPACITY_LABEL);
-    let opacity_slider = create(w!("msctls_trackbar32"), "", 0, pad + inner_pad + 60, y, 230, 22, IDC_OPACITY_SLIDER);
-    SendMessageW(opacity_slider, 0x0406, WPARAM(1), LPARAM(0));   // TBM_SETRANGEMIN = 0
-    SendMessageW(opacity_slider, 0x0408, WPARAM(1), LPARAM(100)); // TBM_SETRANGEMAX = 100
-    SendMessageW(opacity_slider, 0x0405, WPARAM(1), LPARAM((settings.opacity * 100.0) as isize)); // TBM_SETPOS
-    create(w!("STATIC"), &format!("{}%", (settings.opacity * 100.0) as u32), 0, pad + inner_pad + 295, y + 2, 45, 20, IDC_OPACITY_VAL);
-    y += 32;
-
-    // Set radio + checkbox states
-    let win_id = match settings.window_type {
-        crate::config::WindowType::Hann => IDC_WINDOW_HANN,
-        crate::config::WindowType::Hamming => IDC_WINDOW_HAMMING,
-        crate::config::WindowType::BlackmanHarris => IDC_WINDOW_BH,
-    };
-    SendDlgItemMessageW(hwnd, win_id as i32, BM_SETCHECK, WPARAM(1), LPARAM(0));
-
-    let merge_id = match settings.bin_merge {
-        crate::config::BinMergeMode::Max => IDC_MERGE_MAX,
-        crate::config::BinMergeMode::Average => IDC_MERGE_AVG,
-    };
-    SendDlgItemMessageW(hwnd, merge_id as i32, BM_SETCHECK, WPARAM(1), LPARAM(0));
-
-    if settings.log_spread {
-        SendDlgItemMessageW(hwnd, IDC_LOG_SPREAD as i32, BM_SETCHECK, WPARAM(1), LPARAM(0));
-    }
-
-    // ── Restart button — right-aligned ──
-    y += 8;
-    let btn_h = 32;
-    let btn_w = 100;
-    create_btn("Restart", pad + client_w - btn_w, y, btn_w, btn_h, IDC_RESTART);
-    y += btn_h + 8;
-
-    // Preview area
-    create(w!("STATIC"), "", 0, pad, y, client_w, PREVIEW_HEIGHT, IDC_PREVIEW);
-}
-
-fn get_edit_u32(hwnd: HWND, id: u32) -> u32 {
-    unsafe {
-        let ctrl = GetDlgItem(hwnd, id as i32).unwrap_or_default();
-        let mut buf = [0u16; 16];
-        let len = GetWindowTextW(ctrl, &mut buf);
-        let s = String::from_utf16_lossy(&buf[..len as usize]);
-        s.parse().unwrap_or(1)
-    }
-}
-
-
-#[allow(dead_code)]
-fn set_edit_u32(hwnd: HWND, id: u32, value: u32) {
-    unsafe {
-        let ctrl = GetDlgItem(hwnd, id as i32).unwrap_or_default();
-        let text = value.to_string();
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        SetWindowTextW(ctrl, PCWSTR(wide.as_ptr()));
-    }
-}
-
-#[allow(dead_code)]
-fn get_edit_f32(hwnd: HWND, id: u32) -> f32 {
-    unsafe {
-        let ctrl = GetDlgItem(hwnd, id as i32).unwrap_or_default();
-        let mut buf = [0u16; 16];
-        let len = GetWindowTextW(ctrl, &mut buf);
-        let s = String::from_utf16_lossy(&buf[..len as usize]);
-        s.parse().unwrap_or(6.0)
-    }
-}
-
-fn get_slider_val(hwnd: HWND, id: u32) -> i32 {
-    unsafe {
-        let ctrl = GetDlgItem(hwnd, id as i32).unwrap_or_default();
-        SendMessageW(ctrl, 0x0400, WPARAM(0), LPARAM(0)).0 as i32 // TBM_GETPOS
-    }
-}
-
-#[allow(dead_code)]
-fn set_slider_val(hwnd: HWND, id: u32, val: i32) {
-    unsafe {
-        let ctrl = GetDlgItem(hwnd, id as i32).unwrap_or_default();
-        SendMessageW(ctrl, 0x0405, WPARAM(1), LPARAM(val as isize)); // TBM_SETPOS
-    }
-}
-
-#[allow(dead_code)]
-fn set_edit_f32(hwnd: HWND, id: u32, value: f32) {
-    unsafe {
-        let ctrl = GetDlgItem(hwnd, id as i32).unwrap_or_default();
-        let text = format!("{:.1}", value);
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        SetWindowTextW(ctrl, PCWSTR(wide.as_ptr()));
-    }
-}
-
-#[allow(dead_code)]
-fn set_checked(hwnd: HWND, id: u32, checked: bool) {
-    unsafe {
-        SendDlgItemMessageW(
-            hwnd, id as i32, BM_SETCHECK,
-            WPARAM(if checked { 1 } else { 0 }), LPARAM(0),
+            None,
+            instance,
+            None,
+        )
+        .expect("Failed to create settings window");
+        let dark = TRUE;
+        let caption = BACKGROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            size_of::<BOOL>() as u32,
         );
-    }
-}
-
-#[allow(dead_code)]
-fn sync_controls_from_settings(hwnd: HWND, settings: &Settings) {
-    set_checked(hwnd, IDC_BARS, settings.bars);
-    set_checked(hwnd, IDC_INVERT, settings.invert_direction);
-    set_edit_u32(hwnd, IDC_SLEEP_EDIT, settings.sleep_time_ms);
-    set_edit_u32(hwnd, IDC_STEP_EDIT, settings.step_multiplier);
-    set_slider_val(hwnd, IDC_GAIN_EDIT, settings.gain as i32);
-    set_slider_val(hwnd, IDC_OPACITY_SLIDER, (settings.opacity * 100.0) as i32);
-    set_checked(hwnd, IDC_LOG_SPREAD, settings.log_spread);
-
-    set_checked(hwnd, IDC_WINDOW_HANN, settings.window_type == crate::config::WindowType::Hann);
-    set_checked(hwnd, IDC_WINDOW_HAMMING, settings.window_type == crate::config::WindowType::Hamming);
-    set_checked(hwnd, IDC_WINDOW_BH, settings.window_type == crate::config::WindowType::BlackmanHarris);
-    set_checked(hwnd, IDC_MERGE_MAX, settings.bin_merge == crate::config::BinMergeMode::Max);
-    set_checked(hwnd, IDC_MERGE_AVG, settings.bin_merge == crate::config::BinMergeMode::Average);
-}
-
-/// Read all settings from UI controls, apply to shared state, and save.
-fn apply_all_settings(hwnd: HWND, state: &mut UiState) {
-    state.local.sleep_time_ms = get_edit_u32(hwnd, IDC_SLEEP_EDIT);
-    state.local.step_multiplier = get_edit_u32(hwnd, IDC_STEP_EDIT);
-    state.local.bars = is_checked(hwnd, IDC_BARS);
-    state.local.invert_direction = is_checked(hwnd, IDC_INVERT);
-    // freq_cutoff_hz kept at loaded value (no UI control)
-    state.local.log_spread = is_checked(hwnd, IDC_LOG_SPREAD);
-    state.local.gain = get_slider_val(hwnd, IDC_GAIN_EDIT) as f32;
-    state.local.opacity = get_slider_val(hwnd, IDC_OPACITY_SLIDER) as f32 / 100.0;
-
-    state.local.window_type = if is_checked(hwnd, IDC_WINDOW_HAMMING) {
-        crate::config::WindowType::Hamming
-    } else if is_checked(hwnd, IDC_WINDOW_BH) {
-        crate::config::WindowType::BlackmanHarris
-    } else {
-        crate::config::WindowType::Hann
-    };
-
-    state.local.bin_merge = if is_checked(hwnd, IDC_MERGE_AVG) {
-        crate::config::BinMergeMode::Average
-    } else {
-        crate::config::BinMergeMode::Max
-    };
-
-    *state.settings.lock().unwrap() = state.local.clone();
-    let _ = state.local.save();
-}
-
-/// Enable immersive dark mode title bar and set border/caption colors.
-unsafe fn enable_dark_mode(hwnd: HWND) {
-    // DWMWA_USE_IMMERSIVE_DARK_MODE = 20
-    let dark: BOOL = TRUE;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWINDOWATTRIBUTE(20),
-        &dark as *const BOOL as *const _,
-        std::mem::size_of::<BOOL>() as u32,
-    );
-
-    // DWMWA_BORDER_COLOR = 34 — set border to match our background
-    let border_color: u32 = BG_COLOR;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWINDOWATTRIBUTE(34),
-        &border_color as *const u32 as *const _,
-        std::mem::size_of::<u32>() as u32,
-    );
-
-    // DWMWA_CAPTION_COLOR = 35 — set caption/title bar color
-    let caption_color: u32 = BG_COLOR;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWINDOWATTRIBUTE(35),
-        &caption_color as *const u32 as *const _,
-        std::mem::size_of::<u32>() as u32,
-    );
-
-    // DWMWA_TEXT_COLOR = 36 — set title bar text color
-    let text_color: u32 = TEXT_COLOR;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWINDOWATTRIBUTE(36),
-        &text_color as *const u32 as *const _,
-        std::mem::size_of::<u32>() as u32,
-    );
-}
-
-fn is_checked(hwnd: HWND, id: u32) -> bool {
-    unsafe {
-        let result = SendDlgItemMessageW(hwnd, id as i32, BM_GETCHECK, WPARAM(0), LPARAM(0));
-        result.0 == 1
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&raw const caption).cast(),
+            size_of::<COLORREF>() as u32,
+        );
+        let mut state = Box::new(Ui {
+            settings,
+            running,
+            shared,
+            start,
+            stop,
+            tray: tray::TrayIcon::new(hwnd).ok(),
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            view: None,
+            initializing: false,
+            pending_save: false,
+            last_frame: None,
+            last_taskbar_size: None,
+            brush,
+        });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut Ui) as isize);
+        if std::env::args_os().any(|arg| arg == "--settings") {
+            let _ = PostMessageW(hwnd, OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+        }
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if message.hwnd == hwnd && message.message == OPEN_SETTINGS {
+                show_window(hwnd);
+                if state.view.is_none() && !state.initializing {
+                    state.initializing = true;
+                    match create_view(hwnd, state.settings.clone()) {
+                        Ok(view) => state.view = Some(view),
+                        Err(error) => {
+                            log::error!("Failed to open settings: {error}");
+                            let text = wide(&format!(
+                                "Spectrum3K couldn't open its settings. Check that the Microsoft Edge WebView2 Runtime is installed.\n\n{error}"
+                            ));
+                            MessageBoxW(
+                                hwnd,
+                                PCWSTR(text.as_ptr()),
+                                w!("Spectrum3K"),
+                                MB_OK | MB_ICONERROR,
+                            );
+                            ShowWindow(hwnd, SW_HIDE);
+                        }
+                    }
+                    state.initializing = false;
+                }
+                continue;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        state.save();
+        state.view = None;
+        state.tray = None;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(hwnd);
+        DeleteObject(brush);
+        drop(state);
+        CoUninitialize();
     }
 }
 
-unsafe extern "system" fn prefs_wnd_proc(
+unsafe fn show_window(hwnd: HWND) {
+    ShowWindow(
+        hwnd,
+        if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        },
+    );
+    SetForegroundWindow(hwnd);
+}
+
+unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Ui;
+    let Some(state) = state.as_mut() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
     match msg {
-        WM_CREATE => {
-            let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        WM_ERASEBKGND if state.view.is_some() => LRESULT(1),
+        WM_PAINT if state.view.is_none() => {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut paint);
+            FillRect(dc, &paint.rcPaint, state.brush);
+            let mut rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rect);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(0xd0d0d0));
+            let mut text = wide("Opening Spectrum3K settings…");
+            let length = text.len() - 1;
+            DrawTextW(
+                dc,
+                &mut text[..length],
+                &mut rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            EndPaint(hwnd, &paint);
             LRESULT(0)
         }
-        WM_ERASEBKGND => {
-            // Dark background
-            let hdc = HDC(wparam.0 as *mut _);
-            let mut rc = RECT::default();
-            GetClientRect(hwnd, &mut rc);
-            FillRect(hdc, &rc, BG_BRUSH);
-            LRESULT(1)
-        }
-        WM_CTLCOLORSTATIC => {
-            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-            if state_ptr == 0 {
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
+        WM_SIZE => {
+            if let Some(view) = &state.view {
+                resize_view(hwnd, view);
+                let _ = view.controller.SetIsVisible(
+                    wparam.0 as u32 != SIZE_MINIMIZED && IsWindowVisible(hwnd).as_bool(),
+                );
             }
-            let state = &mut *(state_ptr as *mut UiState);
-            let ctrl_hwnd = HWND(lparam.0 as *mut _);
-            let id = GetDlgCtrlID(ctrl_hwnd) as u32;
-            let hdc = HDC(wparam.0 as *mut _);
-
-            // Color swatches
-            let color = match id {
-                IDC_TOP_COLOR_SWATCH => Some(state.local.color_top),
-                IDC_BOTTOM_COLOR_SWATCH => Some(state.local.color_bottom),
-                IDC_PEAK_COLOR_SWATCH => Some(state.local.color_peaks),
-                _ => None,
-            };
-
-            if let Some(c) = color {
-                let cr = COLORREF(c.to_colorref());
-                SetBkColor(hdc, cr);
-                let brush = CreateSolidBrush(cr);
-                return LRESULT(brush.0 as isize);
+            LRESULT(0)
+        }
+        WM_SHOWWINDOW => {
+            if let Some(view) = &state.view {
+                let _ = view.controller.SetIsVisible(wparam.0 != 0);
             }
-
-            // Section headers get accent color
-            match id {
-                IDC_SECTION_DISPLAY | IDC_SECTION_TIMING | IDC_SECTION_COLORS => {
-                    SetTextColor(hdc, COLORREF(ACCENT_COLOR));
-                    SetBkColor(hdc, COLORREF(BG_COLOR));
-                    return LRESULT(BG_BRUSH.0 as isize);
-                }
-                _ => {}
-            }
-
-            // All other static text: light text on dark bg
-            SetTextColor(hdc, COLORREF(TEXT_COLOR));
-            SetBkColor(hdc, COLORREF(BG_COLOR));
-            LRESULT(BG_BRUSH.0 as isize)
-        }
-        WM_CTLCOLORBTN => {
-            let hdc = HDC(wparam.0 as *mut _);
-            SetTextColor(hdc, COLORREF(TEXT_COLOR));
-            SetBkColor(hdc, COLORREF(SURFACE_COLOR));
-            LRESULT(SURFACE_BRUSH.0 as isize)
-        }
-        WM_CTLCOLOREDIT => {
-            let hdc = HDC(wparam.0 as *mut _);
-            SetTextColor(hdc, COLORREF(TEXT_COLOR));
-            SetBkColor(hdc, COLORREF(OVERLAY_COLOR));
-            LRESULT(OVERLAY_BRUSH.0 as isize)
-        }
-        WM_DRAWITEM => {
-            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
-            let id = dis.CtlID;
-            let hdc = dis.hDC;
-            let rc = dis.rcItem;
-
-            let is_pressed = (dis.itemState.0 & 0x0001) != 0; // ODS_SELECTED
-            let is_focus = (dis.itemState.0 & 0x0010) != 0;   // ODS_FOCUS
-
-            // Choose colors: "Apply" gets accent, others get surface
-            let (bg, text, border) = if id == IDC_RESTART {
-                if is_pressed {
-                    (ACCENT_HOVER, BG_COLOR, ACCENT_COLOR)
-                } else {
-                    (ACCENT_COLOR, BG_COLOR, ACCENT_COLOR)
-                }
-            } else if is_pressed {
-                (OVERLAY_COLOR, TEXT_COLOR, BORDER_COLOR)
+            if wparam.0 != 0 {
+                SetTimer(hwnd, PREVIEW_TIMER, 33, None);
             } else {
-                (SURFACE_COLOR, TEXT_COLOR, BORDER_COLOR)
-            };
-
-            // Border
-            let border_brush = CreateSolidBrush(COLORREF(border));
-            FrameRect(hdc, &rc, border_brush);
-            DeleteObject(border_brush);
-
-            // Fill (inset by 1 for border)
-            let inner = RECT {
-                left: rc.left + 1,
-                top: rc.top + 1,
-                right: rc.right - 1,
-                bottom: rc.bottom - 1,
-            };
-            let fill_brush = CreateSolidBrush(COLORREF(bg));
-            FillRect(hdc, &inner, fill_brush);
-            DeleteObject(fill_brush);
-
-            // Text
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(text));
-            let old_font = SelectObject(hdc, HGDIOBJ(UI_FONT.0));
-            let mut text_rc = rc;
-            let mut buf = [0u16; 64];
-            let len = GetWindowTextW(dis.hwndItem, &mut buf);
-            DrawTextW(hdc, &mut buf[..len as usize], &mut text_rc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(hdc, old_font);
-
-            // Focus dotted rect
-            if is_focus {
-                let focus_rc = RECT {
-                    left: rc.left + 3,
-                    top: rc.top + 3,
-                    right: rc.right - 3,
-                    bottom: rc.bottom - 3,
-                };
-                DrawFocusRect(hdc, &focus_rc);
+                let _ = KillTimer(hwnd, PREVIEW_TIMER);
+                state.save();
             }
-
-            LRESULT(1)
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_TIMER => {
-            if wparam.0 == PREVIEW_TIMER_ID {
-                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-                if state_ptr != 0 {
-                    let state = &mut *(state_ptr as *mut UiState);
-
-                    // Init GL preview renderer on first tick
-                    if state.preview_renderer.is_none() {
-                        let preview_hwnd = GetDlgItem(hwnd, IDC_PREVIEW as i32).unwrap_or_default();
-                        if !preview_hwnd.is_invalid() {
-                            let mut r = crate::renderer::Renderer::new(256);
-                            if r.init_on_child(preview_hwnd).is_ok() {
-                                state.preview_renderer = Some(r);
-                            }
-                        }
-                    }
-
-                    // Read shared falloff from taskbar renderer and draw
-                    if let Some(ref mut renderer) = state.preview_renderer {
-                        if let Ok(sf) = state.shared_falloff.lock() {
-                            renderer.render_preview_from_shared(&state.local, &sf);
-                        }
-                    }
-                }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            if let Some(tray) = &mut state.tray {
+                let _ = tray.refresh_appearance();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DPICHANGED => {
+            if let Some(tray) = &mut state.tray {
+                let _ = tray.refresh_appearance();
+            }
+            let suggested = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lparam.0 as *mut MINMAXINFO);
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            info.ptMinTrackSize = POINT {
+                x: 340 * dpi / 96,
+                y: 460 * dpi / 96,
+            };
+            LRESULT(0)
+        }
+        PREVIEW_READY => {
+            state.last_frame = None;
+            state.last_taskbar_size = None;
+            state.preview();
+            LRESULT(0)
+        }
+        SETTINGS_DIRTY => {
+            state.pending_save = true;
+            SetTimer(hwnd, SAVE_TIMER, 200, None);
+            LRESULT(0)
+        }
+        SAVE_SETTINGS => {
+            let _ = KillTimer(hwnd, SAVE_TIMER);
+            state.save();
+            LRESULT(0)
+        }
+        RESTART_CAPTURE => {
+            (state.stop)();
+            (state.start)();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == PREVIEW_TIMER => {
+            if !IsIconic(hwnd).as_bool() {
+                state.preview();
             }
             LRESULT(0)
         }
-        WM_HSCROLL => {
-            // Trackbar slider changed
-            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-            if state_ptr != 0 {
-                let state = &mut *(state_ptr as *mut UiState);
-                apply_all_settings(hwnd, state);
-                // Update value labels
-                let gain_val = get_slider_val(hwnd, IDC_GAIN_EDIT);
-                let opacity_pct = get_slider_val(hwnd, IDC_OPACITY_SLIDER);
-                let gain_ctrl = GetDlgItem(hwnd, IDC_GAIN_VAL as i32).unwrap_or_default();
-                let opacity_ctrl = GetDlgItem(hwnd, IDC_OPACITY_VAL as i32).unwrap_or_default();
-                let gt = format!("{}", gain_val);
-                let ot = format!("{}%", opacity_pct);
-                let gw: Vec<u16> = gt.encode_utf16().chain(std::iter::once(0)).collect();
-                let ow: Vec<u16> = ot.encode_utf16().chain(std::iter::once(0)).collect();
-                SetWindowTextW(gain_ctrl, PCWSTR(gw.as_ptr()));
-                SetWindowTextW(opacity_ctrl, PCWSTR(ow.as_ptr()));
-            }
+        WM_TIMER if wparam.0 == SAVE_TIMER => {
+            let _ = KillTimer(hwnd, SAVE_TIMER);
+            state.save();
             LRESULT(0)
         }
         WM_COMMAND => {
-            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-            if state_ptr == 0 {
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
-            }
-            let state = &mut *(state_ptr as *mut UiState);
-            let cmd = (wparam.0 & 0xFFFF) as u32;
-            let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            let is_click = notify == 0; // BN_CLICKED
-            let is_edit_change = notify == 0x0200; // EN_KILLFOCUS — apply when leaving field
-
-            match cmd {
-                // Color dialogs
-                IDC_TOP_COLOR_BTN => {
-                    state.local.color_top = show_color_dialog(hwnd, state.local.color_top);
-                    let _ = InvalidateRect(hwnd, None, true);
-                    apply_all_settings(hwnd, state);
+            match (wparam.0 & 0xFFFF) as u32 {
+                tray::CMD_SHOW_CONFIG => {
+                    let _ = PostMessageW(hwnd, OPEN_SETTINGS, WPARAM(0), LPARAM(0));
                 }
-                IDC_BOTTOM_COLOR_BTN => {
-                    state.local.color_bottom = show_color_dialog(hwnd, state.local.color_bottom);
-                    let _ = InvalidateRect(hwnd, None, true);
-                    apply_all_settings(hwnd, state);
-                }
-                IDC_PEAK_COLOR_BTN => {
-                    state.local.color_peaks = show_color_dialog(hwnd, state.local.color_peaks);
-                    let _ = InvalidateRect(hwnd, None, true);
-                    apply_all_settings(hwnd, state);
-                }
-                // Checkboxes and radios — auto-apply on click
-                IDC_BARS | IDC_INVERT | IDC_LOG_SPREAD |
-                IDC_WINDOW_HANN | IDC_WINDOW_HAMMING | IDC_WINDOW_BH |
-                IDC_MERGE_MAX | IDC_MERGE_AVG if is_click => {
-                    apply_all_settings(hwnd, state);
-                }
-                // Edit fields — apply on focus loss
-                IDC_SLEEP_EDIT | IDC_STEP_EDIT |
-                IDC_GAIN_EDIT if is_edit_change => {
-                    apply_all_settings(hwnd, state);
-                }
-                // Restart audio
-                IDC_RESTART => {
-                    (state.stop_fn)();
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    (state.start_fn)();
-                }
-                // Tray commands
-                cmd if cmd == tray::CMD_SHOW_CONFIG => {
-                    ShowWindow(hwnd, SW_SHOW);
-                    let _ = SetForegroundWindow(hwnd);
-                }
-                cmd if cmd == tray::CMD_HIDE_CONFIG => {
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-                cmd if cmd == tray::CMD_START => {
-                    (state.start_fn)();
-                }
-                cmd if cmd == tray::CMD_STOP => {
-                    (state.stop_fn)();
-                }
-                cmd if cmd == tray::CMD_EXIT => {
-                    PostQuitMessage(0);
-                }
-                _ => {}
+                tray::CMD_START => (state.start)(),
+                tray::CMD_STOP => (state.stop)(),
+                tray::CMD_EXIT => PostQuitMessage(0),
+                _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
             }
             LRESULT(0)
         }
-        msg if msg == tray::TRAY_MSG => {
-            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-            if state_ptr == 0 {
-                return LRESULT(0);
-            }
-            let state = &*(state_ptr as *const UiState);
-            let event = (lparam.0 & 0xFFFF) as u32;
-            match event {
+        tray::TRAY_MSG => {
+            match (lparam.0 & 0xFFFF) as u32 {
                 WM_LBUTTONDBLCLK => {
-                    ShowWindow(hwnd, SW_SHOW);
-                    let _ = SetForegroundWindow(hwnd);
+                    let _ = PostMessageW(hwnd, OPEN_SETTINGS, WPARAM(0), LPARAM(0));
                 }
                 WM_RBUTTONDOWN | WM_CONTEXTMENU => {
                     if let Some(tray) = &state.tray {
-                        let running = state.is_running.load(std::sync::atomic::Ordering::Relaxed);
-                        tray.show_context_menu(running);
+                        tray.show_context_menu(state.running.load(Ordering::Relaxed));
                     }
                 }
                 _ => {}
@@ -776,8 +619,15 @@ unsafe extern "system" fn prefs_wnd_proc(
             ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
         }
-        WM_DESTROY => {
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION if wparam.0 != 0 => {
+            state.save();
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+        msg if msg == state.taskbar_created && msg != 0 => {
+            drop(state.tray.take());
+            state.tray = tray::TrayIcon::new(hwnd).ok();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
