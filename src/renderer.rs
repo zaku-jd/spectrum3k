@@ -243,6 +243,7 @@ const GLOW_FACE_HALF_WIDTH: f32 = 10.0;
 const GLOW_FACE_HALF_HEIGHT: f32 = 6.0;
 const GLOW_BORDER: f32 = 6.0;
 const GLOW_ATLAS_COLUMNS: usize = 16;
+const GLOW_SHEET_HEIGHT: usize = GLOW_TILE_HEIGHT * (256 / GLOW_ATLAS_COLUMNS);
 
 struct LedGlow {
     bitmap: ID2D1Bitmap,
@@ -252,10 +253,11 @@ struct LedGlow {
 impl LedGlow {
     unsafe fn new(target: &ID2D1RenderTarget, palette: (MeterTone, bool)) -> Result<Self> {
         let width = GLOW_TILE_WIDTH * GLOW_ATLAS_COLUMNS;
-        let height = GLOW_TILE_HEIGHT * (256 / GLOW_ATLAS_COLUMNS);
+        let height = GLOW_SHEET_HEIGHT * 2;
         let mut pixels = vec![0_u32; width * height];
         let stops = palette.0.stops();
-        let profile: [(bool, f32); GLOW_TILE_WIDTH * GLOW_TILE_HEIGHT] =
+        // The lower half of the atlas stores the soft light behind whole columns.
+        let profile: [(bool, f32, f32); GLOW_TILE_WIDTH * GLOW_TILE_HEIGHT] =
             std::array::from_fn(|index| {
                 let x = (index % GLOW_TILE_WIDTH) as f32 + 0.5 - GLOW_TILE_WIDTH as f32 * 0.5;
                 let y = (index / GLOW_TILE_WIDTH) as f32 + 0.5 - GLOW_TILE_HEIGHT as f32 * 0.5;
@@ -270,32 +272,49 @@ impl LedGlow {
                     (0.25 * (-18.0 * falloff).exp() + 0.12 * (-3.6 * falloff).exp())
                         * (1.0 - distance).max(0.0)
                 };
-                (face, strength)
+                let fade = |normalized: f32| (1.0 - normalized * normalized).powi(2);
+                let bloom = fade(x / (GLOW_TILE_WIDTH as f32 * 0.5))
+                    * fade(y / (GLOW_TILE_HEIGHT as f32 * 0.5));
+                (face, strength, bloom)
             });
         for value in 0..256 {
             let level = value as f32 / 255.0;
             let tint = meter_color(stops, level, palette.1);
-            let hotspot = 0.47 * level.powf(1.55);
-            let halo = 0.44 + level * 0.56;
+            let energy = level.sqrt();
+            let hottest = tint.r.max(tint.g).max(tint.b);
+            let lamp = |channel: f32| channel / hottest * (0.90 + energy * 0.10);
+            let [red, green, blue] = [lamp(tint.r), lamp(tint.g), lamp(tint.b)];
+            let [bloom_red, bloom_green, bloom_blue] =
+                [red, green, blue].map(|channel| channel.powf(1.55));
+            let hotspot = 0.34 + 0.48 * energy;
+            let halo = 0.55 + energy * 0.45;
+            let bloom = 0.32 + energy * 0.30;
             let start = (value / GLOW_ATLAS_COLUMNS) * GLOW_TILE_HEIGHT * width
                 + (value % GLOW_ATLAS_COLUMNS) * GLOW_TILE_WIDTH;
-            for (index, (face, strength)) in profile.iter().copied().enumerate() {
+            for (index, (face, strength, bloom_shape)) in profile.iter().copied().enumerate() {
                 let byte = |channel: f32| (channel * 255.0).round() as u8;
                 let pixel = if face {
                     let whiten = hotspot * strength;
                     let mix = |channel| byte(channel + (1.0 - channel) * whiten);
-                    [mix(tint.b), mix(tint.g), mix(tint.r), 255]
+                    [mix(blue), mix(green), mix(red), 255]
                 } else {
                     let alpha = halo * strength;
                     [
-                        byte(tint.b * alpha),
-                        byte(tint.g * alpha),
-                        byte(tint.r * alpha),
+                        byte(blue * alpha),
+                        byte(green * alpha),
+                        byte(red * alpha),
                         byte(alpha),
                     ]
                 };
                 let offset = index / GLOW_TILE_WIDTH * width + index % GLOW_TILE_WIDTH;
                 pixels[start + offset] = u32::from_le_bytes(pixel);
+                let alpha = bloom * bloom_shape;
+                pixels[start + offset + GLOW_SHEET_HEIGHT * width] = u32::from_le_bytes([
+                    byte(bloom_blue * alpha),
+                    byte(bloom_green * alpha),
+                    byte(bloom_red * alpha),
+                    byte(alpha),
+                ]);
             }
         }
         let bitmap = target.CreateBitmap(
@@ -317,6 +336,50 @@ impl LedGlow {
         Ok(Self { bitmap, palette })
     }
 
+    fn tile_origin(value: i16) -> (f32, f32) {
+        let value = value.clamp(0, 255) as usize;
+        (
+            ((value % GLOW_ATLAS_COLUMNS) * GLOW_TILE_WIDTH) as f32,
+            ((value / GLOW_ATLAS_COLUMNS) * GLOW_TILE_HEIGHT) as f32,
+        )
+    }
+
+    fn bloom_padding(height: f32) -> f32 {
+        (4.0 + height * 0.25).min(11.0)
+    }
+
+    unsafe fn draw_bloom(
+        &self,
+        target: &ID2D1RenderTarget,
+        column: D2D_RECT_F,
+        value: i16,
+        opacity: f32,
+    ) {
+        let pad_y = Self::bloom_padding(column.bottom - column.top);
+        let pad_x = (3.0 + (column.right - column.left) * 0.42).min(pad_y);
+        let (x, y) = Self::tile_origin(value);
+        let top = y + GLOW_SHEET_HEIGHT as f32;
+        let source = D2D_RECT_F {
+            left: x,
+            top,
+            right: x + GLOW_TILE_WIDTH as f32,
+            bottom: top + GLOW_TILE_HEIGHT as f32,
+        };
+        let destination = D2D_RECT_F {
+            left: column.left - pad_x,
+            top: column.top - pad_y,
+            right: column.right + pad_x,
+            bottom: column.bottom + pad_y * 0.35,
+        };
+        target.DrawBitmap(
+            &self.bitmap,
+            Some(&destination),
+            opacity,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            Some(&source),
+        );
+    }
+
     unsafe fn draw(&self, target: &ID2D1RenderTarget, cell: D2D_RECT_F, value: i16, opacity: f32) {
         let width = cell.right - cell.left;
         let height = cell.bottom - cell.top;
@@ -326,11 +389,9 @@ impl LedGlow {
         let pad_y = (height * (GLOW_BORDER / (2.0 * GLOW_FACE_HALF_HEIGHT))).min(extent);
         let source_half_width = GLOW_FACE_HALF_WIDTH * (1.0 + 2.0 * pad_x / width);
         let source_half_height = GLOW_FACE_HALF_HEIGHT * (1.0 + 2.0 * pad_y / height);
-        let value = value.clamp(0, 255) as usize;
-        let source_x =
-            ((value % GLOW_ATLAS_COLUMNS) * GLOW_TILE_WIDTH) as f32 + GLOW_TILE_WIDTH as f32 * 0.5;
-        let source_y = ((value / GLOW_ATLAS_COLUMNS) * GLOW_TILE_HEIGHT) as f32
-            + GLOW_TILE_HEIGHT as f32 * 0.5;
+        let (x, y) = Self::tile_origin(value);
+        let source_x = x + GLOW_TILE_WIDTH as f32 * 0.5;
+        let source_y = y + GLOW_TILE_HEIGHT as f32 * 0.5;
         let source = D2D_RECT_F {
             left: source_x - source_half_width,
             top: source_y - source_half_height,
@@ -365,7 +426,7 @@ impl MeterPaint {
         }
         let solid = self.solid.as_ref().unwrap();
         solid.SetOpacity(opacity);
-        let glow = if settings.led && settings.led_glow {
+        let glow = if settings.led_glow_enabled() {
             let palette = (settings.meter_tone, settings.meter_gradient);
             if self
                 .glow
@@ -597,7 +658,7 @@ impl Renderer {
         }
     }
 
-    fn render_d2d(&mut self, screen: RECT, settings: &Settings) -> Result<()> {
+    fn render_d2d(&mut self, screen: RECT, band_height: i32, settings: &Settings) -> Result<()> {
         let size = SIZE {
             cx: screen.right - screen.left,
             cy: screen.bottom - screen.top,
@@ -643,7 +704,7 @@ impl Renderer {
                 &self.peaks,
                 size.cx as f32,
                 size.cy as f32,
-                size.cy as f32,
+                band_height as f32,
                 settings,
             );
             if let Err(error) = target.EndDraw(None, None) {
@@ -844,19 +905,10 @@ unsafe fn draw_spectrum(
         let fixed_width = desired.min(width);
         let margin =
             ((width - count as f32 * fixed_width - (count - 1) as f32 * spacing) * 0.5).max(0.0);
-        for i in 0..count {
-            let range = i * values.len() / count..(i + 1) * values.len() / count;
-            let value = range.clone().map(|j| values.at(j)).max().unwrap_or(0);
-            let peak = if settings.show_peaks {
-                range.map(|j| peak_values.at(j)).max().unwrap_or(0)
-            } else {
-                0
-            };
-            if value == 0 && peak == 0 {
-                continue;
-            }
-            let (left, right) = if desired == 0.0 {
-                let inset = (spacing * 0.5).min((step - 1.0).max(0.0) * 0.5);
+        let inset = (spacing * 0.5).min((step - 1.0).max(0.0) * 0.5);
+        let range = |i| i * values.len() / count..(i + 1) * values.len() / count;
+        let column = |i| {
+            if desired == 0.0 {
                 (
                     i as f32 * step + if i == 0 { 0.0 } else { inset },
                     (i + 1) as f32 * step - if i + 1 == count { 0.0 } else { inset },
@@ -864,7 +916,41 @@ unsafe fn draw_spectrum(
             } else {
                 let start = margin + i as f32 * (fixed_width + spacing);
                 (start, start + fixed_width)
+            }
+        };
+        let cell = (settings.led_height as f32).min(reach);
+        if let Some(glow) = glow {
+            for i in 0..count {
+                let value = range(i).map(|j| values.at(j)).max().unwrap_or(0);
+                let height = bottom - bar_y(value);
+                if height >= cell * 0.5 {
+                    let (left, right) = column(i);
+                    glow.draw_bloom(
+                        target,
+                        D2D_RECT_F {
+                            left,
+                            right,
+                            top: bottom - height.max(cell),
+                            bottom,
+                        },
+                        value,
+                        opacity,
+                    );
+                }
+            }
+        }
+        for i in 0..count {
+            let bins = range(i);
+            let value = bins.clone().map(|j| values.at(j)).max().unwrap_or(0);
+            let peak = if settings.show_peaks {
+                bins.map(|j| peak_values.at(j)).max().unwrap_or(0)
+            } else {
+                0
             };
+            if value == 0 && peak == 0 {
+                continue;
+            }
+            let (left, right) = column(i);
             if value > 0 {
                 let top = bar_y(value);
                 let fill: &ID2D1Brush = if let Some(brush) = meter_brush {
@@ -1108,8 +1194,14 @@ pub fn render_loop(
         if let Some(taskbar) = visible {
             if draw_frame || !renderer.shown {
                 let mut band = taskbar.rect;
-                band.top = band.bottom - band_height(band.bottom - band.top, &settings);
-                match renderer.render_d2d(band, &settings) {
+                let height = band_height(band.bottom - band.top, &settings);
+                let padding = if settings.led_glow_enabled() {
+                    LedGlow::bloom_padding(height as f32).ceil() as i32
+                } else {
+                    0
+                };
+                band.top = band.top.max(band.bottom - height - padding);
+                match renderer.render_d2d(band, height, &settings) {
                     Ok(()) => {
                         logged_render_error = false;
                         if !renderer.shown && renderer.update_position(taskbar.hwnd()).is_ok() {
@@ -1445,7 +1537,7 @@ mod tests {
                     &[0; 16],
                     width as f32,
                     height as f32,
-                    height as f32,
+                    26.0,
                     &settings,
                 )?;
                 target.EndDraw(None, None)?;
@@ -1454,17 +1546,23 @@ mod tests {
                 let red = |pixel: u32| (pixel >> 16) & 255;
                 let center = pixel(35, 38);
                 let gap_alpha = pixel(35, 36) >> 24;
+                let bloom_alpha = pixel(35, 12) >> 24;
                 assert_eq!(center >> 24, 255);
                 assert_eq!(pixel(35, 0) >> 24, 0, "light stays local to the lit rows");
                 if led_glow {
                     assert!(red(center) > red(pixel(31, 38)) + 30);
                     assert!(
-                        (1..100).contains(&gap_alpha),
+                        (1..210).contains(&gap_alpha),
                         "glow alpha in gap: {gap_alpha}"
+                    );
+                    assert!(
+                        bloom_alpha >= 10,
+                        "halo is visible above the brightest LED row: {bloom_alpha}"
                     );
                 } else {
                     assert_eq!(red(center), 8);
                     assert_eq!(gap_alpha, 0);
+                    assert_eq!(bloom_alpha, 0);
                 }
             }
         }

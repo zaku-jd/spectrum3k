@@ -122,6 +122,7 @@
   }
 
   function updateControls() {
+    canvas.style.opacity = settings.spectrum_opacity;
     for (const [id, info] of Object.entries(sliders)) {
       const input = $(id);
       input.value = Math.round(settings[id] * (info.scale ?? 1) * 100) / 100;
@@ -390,13 +391,13 @@
 
   // Match the native renderer's small, cached atlas of LED faces and halos.
   const tileWidth = 32, tileHeight = 24, faceHalfWidth = 10, faceHalfHeight = 6, border = 6;
-  const atlasColumns = 16;
+  const atlasColumns = 16, sheetHeight = tileHeight * 256 / atlasColumns;
   let glowAtlas, glowTable;
 
   function prepareGlow(table) {
     if (glowTable === table) return;
     glowAtlas ??= document.createElement("canvas");
-    const width = tileWidth * atlasColumns, height = tileHeight * 256 / atlasColumns;
+    const width = tileWidth * atlasColumns, height = sheetHeight * 2;
     if (glowAtlas.width !== width) glowAtlas.width = width;
     if (glowAtlas.height !== height) glowAtlas.height = height;
     const atlasContext = glowAtlas.getContext("2d");
@@ -411,20 +412,33 @@
         ? Math.exp(-.5 * ((x / 3.3) ** 2 + (y / 3) ** 2))
         : (.25 * Math.exp(-18 * distance ** 2) + .12 * Math.exp(-3.6 * distance ** 2))
           * Math.max(0, 1 - distance);
-      return { face, strength };
+      const fade = normalized => (1 - normalized * normalized) ** 2;
+      const bloom = fade(x / (tileWidth / 2)) * fade(y / (tileHeight / 2));
+      return { face, strength, bloom };
     });
     for (let value = 0; value < table.length; value++) {
-      const [r, g, b] = table[value].bytes;
-      const level = value / 255, hotspot = .47 * level ** 1.55, halo = .44 + level * .56;
+      const [red, green, blue] = table[value].bytes;
+      const energy = Math.sqrt(value / 255);
+      const hottest = Math.max(red, green, blue);
+      const lamp = channel => channel / hottest * (.9 + energy * .10);
+      const [r, g, b] = [lamp(red), lamp(green), lamp(blue)];
+      const [bloomRed, bloomGreen, bloomBlue] = [r, g, b].map(channel => channel ** 1.55 * 255);
+      const hotspot = .34 + energy * .48, halo = .55 + energy * .45;
+      const bloom = .32 + energy * .30;
       const start = Math.floor(value / atlasColumns) * tileHeight * width + (value % atlasColumns) * tileWidth;
       for (let i = 0; i < profile.length; i++) {
-        const { face, strength } = profile[i];
+        const lampPixel = profile[i];
         const offset = (start + Math.floor(i / tileWidth) * width + i % tileWidth) * 4;
-        const whiten = face ? hotspot * strength : 0;
-        pixels.data[offset] = r + (255 - r) * whiten;
-        pixels.data[offset + 1] = g + (255 - g) * whiten;
-        pixels.data[offset + 2] = b + (255 - b) * whiten;
-        pixels.data[offset + 3] = face ? 255 : 255 * halo * strength;
+        const whiten = lampPixel.face ? hotspot * lampPixel.strength : 0;
+        pixels.data[offset] = (r + (1 - r) * whiten) * 255;
+        pixels.data[offset + 1] = (g + (1 - g) * whiten) * 255;
+        pixels.data[offset + 2] = (b + (1 - b) * whiten) * 255;
+        pixels.data[offset + 3] = lampPixel.face ? 255 : 255 * halo * lampPixel.strength;
+        const bloomOffset = offset + sheetHeight * width * 4;
+        pixels.data[bloomOffset] = bloomRed;
+        pixels.data[bloomOffset + 1] = bloomGreen;
+        pixels.data[bloomOffset + 2] = bloomBlue;
+        pixels.data[bloomOffset + 3] = 255 * bloom * lampPixel.bloom;
       }
     }
     atlasContext.putImageData(pixels, 0, 0);
@@ -441,6 +455,15 @@
     const y = (Math.floor(value / atlasColumns) + .5) * tileHeight;
     context.drawImage(glowAtlas, x - halfWidth, y - halfHeight, 2 * halfWidth, 2 * halfHeight,
       left - padX, top - padY, width + 2 * padX, height + 2 * padY);
+  }
+
+  function drawBloom(value, left, top, width, height) {
+    const padY = Math.min(4 + height * .25, 11);
+    const padX = Math.min(3 + width * .42, padY);
+    const x = value % atlasColumns * tileWidth;
+    const y = sheetHeight + Math.floor(value / atlasColumns) * tileHeight;
+    context.drawImage(glowAtlas, x, y, tileWidth, tileHeight,
+      left - padX, top - padY, width + 2 * padX, height + 1.35 * padY);
   }
 
   function meterContour(width, values, table) {
@@ -503,7 +526,7 @@
     const meterLed = settings.led && meter;
     const meterTable = meterTables.get(settings.meter_tone)[Number(settings.meter_gradient)];
     const glow = meterLed && settings.led_glow;
-    context.globalAlpha = settings.spectrum_opacity;
+    context.globalAlpha = 1;
     if (settings.bars || settings.led) {
       const cap = settings.show_peaks ? Math.min(settings.peak_thickness, bandHeight * .4) : 0;
       const gap = settings.show_peaks ? Math.min(clamp(bandHeight * .08, .15, 1.5), bandHeight * .2) : 0;
@@ -516,44 +539,60 @@
       const margin = Math.max(0, (width - count * fixedWidth - (count - 1) * spacing) / 2);
       const inset = Math.min(spacing * .5, Math.max(0, step - 1) * .5);
       const fullFill = settings.palette === "rainbow" ? spectrumFill(width, height, height - depth) : null;
-      if (glow) prepareGlow(meterTable);
-      for (let i = 0; i < count; i++) {
-        const left = desired ? margin + i * (fixedWidth + spacing) : i * step + (i ? inset : 0);
-        const right = desired ? left + fixedWidth : (i + 1) * step - (i + 1 < count ? inset : 0);
-        if (right + origin < -3 || left + origin > pixelWidth + 3) continue;
-        const from = Math.floor(i * values.length / count), to = Math.floor((i + 1) * values.length / count);
-        let bar = 0, peak = 0;
-        for (let j = from; j < to; j++) {
-          bar = Math.max(bar, values[j]);
-          if (settings.show_peaks) peak = Math.max(peak, peaks[j]);
-        }
-        const top = height - bar * depth / 255;
-        if (bar > 0) {
-          context.globalAlpha = settings.spectrum_opacity * (settings.led ? 1 : .72);
-          if (!glow) context.fillStyle = meter ? meterTable[bar].css : fullFill ?? spectrumFill(width, height, top);
-          if (settings.led) {
-            const cellWidth = right - left;
-            for (let offset = 0; offset < depth; offset += settings.led_height + 1) {
-              const cell = Math.min(settings.led_height, depth - offset);
-              if (height - top < offset + cell * .5) break;
-              const cellTop = height - offset - cell;
-              if (glow) drawGlow(bar, left, cellTop, cellWidth, cell);
-              else context.fillRect(left, cellTop, cellWidth, cell);
-            }
-          } else {
-            context.fillRect(left, top, right - left, height - top);
+      const firstCell = Math.min(settings.led_height, depth);
+      const padding = glow ? 11 : 0;
+      const leftEdge = -origin - padding, rightEdge = pixelWidth - origin + padding;
+      function drawColumns(bloom) {
+        for (let i = 0; i < count; i++) {
+          const left = desired ? margin + i * (fixedWidth + spacing) : i * step + (i ? inset : 0);
+          const right = desired ? left + fixedWidth : (i + 1) * step - (i + 1 < count ? inset : 0);
+          if (right < leftEdge || left > rightEdge) continue;
+          const from = Math.floor(i * values.length / count), to = Math.floor((i + 1) * values.length / count);
+          let bar = 0, peak = 0;
+          for (let j = from; j < to; j++) {
+            bar = Math.max(bar, values[j]);
+            if (settings.show_peaks && !bloom) peak = Math.max(peak, peaks[j]);
           }
-        }
-        if (peak > 0) {
-          context.globalAlpha = settings.spectrum_opacity;
-          const capTop = height - peak * depth / 255 - gap - cap;
-          if (glow) drawGlow(peak, left, capTop, right - left, cap);
-          else {
-            context.fillStyle = meterLed ? meterTable[peak].css : capColor;
-            context.fillRect(left, capTop, right - left, cap);
+          const top = height - bar * depth / 255;
+          if (bloom) {
+            if (height - top >= firstCell * .5) {
+              const litHeight = Math.max(height - top, firstCell);
+              drawBloom(bar, left, height - litHeight, right - left, litHeight);
+            }
+            continue;
+          }
+          if (bar > 0) {
+            context.globalAlpha = settings.led ? 1 : .72;
+            if (!glow) context.fillStyle = meter ? meterTable[bar].css : fullFill ?? spectrumFill(width, height, top);
+            if (settings.led) {
+              const cellWidth = right - left;
+              for (let offset = 0; offset < depth; offset += settings.led_height + 1) {
+                const cell = Math.min(settings.led_height, depth - offset);
+                if (height - top < offset + cell * .5) break;
+                const cellTop = height - offset - cell;
+                if (glow) drawGlow(bar, left, cellTop, cellWidth, cell);
+                else context.fillRect(left, cellTop, cellWidth, cell);
+              }
+            } else {
+              context.fillRect(left, top, right - left, height - top);
+            }
+          }
+          if (peak > 0) {
+            context.globalAlpha = 1;
+            const capTop = height - peak * depth / 255 - gap - cap;
+            if (glow) drawGlow(peak, left, capTop, right - left, cap);
+            else {
+              context.fillStyle = meterLed ? meterTable[peak].css : capColor;
+              context.fillRect(left, capTop, right - left, cap);
+            }
           }
         }
       }
+      if (glow) {
+        prepareGlow(meterTable);
+        drawColumns(true);
+      }
+      drawColumns(false);
     } else {
       const toY = value => height - value * bandHeight / 255;
       const step = width / (values.length - 1);

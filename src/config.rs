@@ -177,6 +177,10 @@ impl Settings {
         self.bars || self.led
     }
 
+    pub fn led_glow_enabled(&self) -> bool {
+        self.led && self.palette == Palette::Meter && self.led_glow
+    }
+
     pub fn column_width_and_spacing(&self) -> (f32, f32) {
         if self.led {
             (

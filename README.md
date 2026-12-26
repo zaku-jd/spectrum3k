@@ -33,6 +33,10 @@ The settings window uses the Microsoft Edge WebView2 Runtime, which ships with W
 
 Settings are stored beside the executable in `spectrum3k.toml`. When creating settings for the first time, it also reads a `vis_taskbar.toml` in the same folder and carries across the style, gain, colors, opacity, height, direction, refresh interval, and peak thickness.
 
+## Start in the tray at sign-in
+
+Automatic startup is off by default. Keep the executable in a permanent folder. Press **Win + R**, enter **shell:startup**, and press **Enter**. Right-drag the executable into that folder and choose **Create shortcuts here**. Leave out `--settings` so only the tray icon and spectrum appear. Delete the shortcut to disable automatic startup.
+
 ## Audio and display
 
 - WASAPI loopback reads shared-mode output in stereo, with mono duplicated to both channels.

@@ -2,6 +2,12 @@
 
 This file records changes to Spectrum3K and its upstream project, vis_taskbar.
 
+## [0.1.2] - 2026-12-07
+
+- Brightened LED centers and widened the colored halo in the overlay and preview.
+- Cached glow textures and limited the halo to lit columns.
+- Documented optional tray startup at Windows sign-in.
+
 ## [0.1.1] - 2026-12-06
 
 - Added Green, Teal, Amber, and Ice blue Meter palettes for Retro and Gradient.
