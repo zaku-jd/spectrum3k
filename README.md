@@ -16,13 +16,6 @@ Made by [@zaku-jd](https://github.com/zaku-jd). Original idea and base code by V
 
 ![Rainbow LEDs showing isolated frequency bands on the Windows 11 taskbar](assets/screenshots/taskbar-04.png)
 
-<details>
-<summary>LED color reference</summary>
-
-<img src="assets/screenshots/led-color-reference.jpg" alt="Vintage phone backlights in blue, white, green and amber" width="330">
-
-</details>
-
 ## Run
 
 Extract the portable ZIP and run `spectrum3k.exe` on Windows 11. Double-click its tray icon to open settings. The tray menu also starts or stops capture. Run `spectrum3k.exe --settings` to open settings on launch. [Download the portable release](https://github.com/zaku-jd/spectrum3k/releases/latest)
